@@ -1,4 +1,5 @@
 mod logging;
+mod restart;
 mod settings;
 
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
@@ -6,6 +7,7 @@ use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 use anyhow::{Result, anyhow, bail};
 use certpull::{acm::AcmSource, store::FileStore};
 use certpull_core::{ExportError, Outcome, run};
+use restart::Restarter;
 
 const USAGE: &str = "使い方: certpull --config <TOMLファイル>";
 
@@ -50,7 +52,19 @@ fn start(mut args: impl Iterator<Item = OsString>) -> Result<Option<Outcome>> {
         .enable_all()
         .build()
         .map_err(|_| anyhow!("非同期ランタイムを起動できませんでした"))?;
-    Ok(Some(runtime.block_on(execute(settings))?))
+    let outcome = runtime.block_on(execute(settings));
+    #[cfg(windows)]
+    if matches!(
+        &outcome,
+        Err(ExportError::Restart {
+            detail: certpull_core::CommandFailure::TimedOut,
+            ..
+        })
+    ) {
+        // SCM がまだ応答していなくても、期限を過ぎて CLI を待たせない。
+        runtime.shutdown_background();
+    }
+    Ok(Some(outcome?))
 }
 
 async fn execute(settings: settings::Settings) -> Result<Outcome, ExportError> {
@@ -59,7 +73,7 @@ async fn execute(settings: settings::Settings) -> Result<Outcome, ExportError> {
     let store = FileStore::new(settings.output_dir);
     #[cfg(windows)]
     let store = FileStore::new(settings.output_dir, settings.server_account);
-    run(&source, &store).await
+    run(&source, &store, &Restarter(settings.web_server)).await
 }
 
 fn report_failure(error: &anyhow::Error) -> ExitCode {

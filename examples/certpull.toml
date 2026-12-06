@@ -5,3 +5,9 @@ output_dir = "./certificates"
 # Windows のみ。Web サーバーが certpull と別のアカウントで動く場合に指定します。
 # 例は Web サーバーが LocalSystem で動く場合。実際の実行アカウントに置き換えてください。
 # server_account = 'NT AUTHORITY\SYSTEM'
+
+# Linux で保存後のサービス操作を有効にする例。Windows は windows/certpull.toml を参照してください。
+# 実際のサービス名と、必要なら設定検証用の実行ファイルを指定してください。
+# [web_server]
+# kind = "nginx"
+# service = "nginx.service"

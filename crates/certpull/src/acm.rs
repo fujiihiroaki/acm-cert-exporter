@@ -155,7 +155,7 @@ mod tests {
     use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
     use aws_smithy_types::body::SdkBody;
     use aws_types::os_shim_internal::{Env, Fs};
-    use certpull_core::{CertificateStore, run};
+    use certpull_core::{CertificateStore, ServiceRestarter, run};
     use pkcs8::{
         LineEnding, PrivateKeyInfoRef,
         der::{Decode, SecretDocument},
@@ -276,9 +276,9 @@ mod tests {
         assert!(der.as_bytes() == plain);
     }
 
-    struct UntouchedStore;
+    struct Untouched;
 
-    impl CertificateStore for UntouchedStore {
+    impl CertificateStore for Untouched {
         async fn current_serial(&self) -> Result<Option<String>, ExportError> {
             panic!("認証失敗後に保存先を読み取らない");
         }
@@ -288,12 +288,22 @@ mod tests {
         }
     }
 
+    impl ServiceRestarter for Untouched {
+        async fn verify_config(&self) -> Result<(), ExportError> {
+            panic!("認証失敗後に設定を検証しない");
+        }
+
+        async fn apply(&self) -> Result<(), ExportError> {
+            panic!("認証失敗後にサービスを操作しない");
+        }
+    }
+
     #[tokio::test]
     async fn no_credentials_leaves_the_store_untouched() {
         let http = StaticReplayClient::new(vec![]);
         let source = mock_source(http.clone(), false).await;
         assert!(matches!(
-            run(&source, &UntouchedStore).await,
+            run(&source, &Untouched, &Untouched).await,
             Err(ExportError::Authentication)
         ));
         assert_eq!(http.actual_requests().count(), 0);

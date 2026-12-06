@@ -1,6 +1,7 @@
 [Unit]
-Description=ACM 証明書を保存する
+Description=ACM 証明書を保存する（ユーザー単位）
 
 [Service]
 Type=oneshot
+# 保存専用の例です。web_server を使う場合は system/ のユニットを参照してください。
 ExecStart=/usr/local/bin/certpull --config %h/.config/certpull/certpull.toml

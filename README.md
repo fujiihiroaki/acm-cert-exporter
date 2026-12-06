@@ -1,6 +1,6 @@
 # certpull
 
-AWS Certificate Manager (ACM) のエクスポート可能なパブリック証明書を、Windows または Linux の Apache/nginx 向けに保存します。1回起動するたびに ACM のシリアル番号と `cert.pem` を比較し、変更がある場合にだけファイルを入れ替えます。Web サーバーの再起動や再読み込みは行いません。
+AWS Certificate Manager (ACM) のエクスポート可能なパブリック証明書を、Windows または Linux の Apache/nginx 向けに保存します。起動するたびに ACM のシリアル番号と `cert.pem` を比較し、変更がある場合にだけファイルを入れ替えます。設定で有効にすると、保存後に Web サーバーの設定を検証し、サービスを再読み込みまたは再起動します。
 
 ## 設定と実行
 
@@ -30,7 +30,7 @@ cargo build --release -p certpull
 certpull --config certpull.toml
 ```
 
-`certpull` コマンドは、ビルドした `target/release/certpull`（Windows では `certpull.exe`）を `PATH` に置いて実行します。変更なし、または保存成功なら終了コード `0`、失敗なら非ゼロを返します。ログは標準エラー出力に出ます。
+`certpull` コマンドは、ビルドした `target/release/certpull`（Windows では `certpull.exe`）を `PATH` に置いて実行します。変更なし、または必要な処理がすべて成功した場合は終了コード `0`、失敗なら非ゼロを返します。ログは標準エラー出力に出ます。
 
 保存先には `cert.pem`、`chain.pem`、`fullchain.pem`、`privkey.pem` が作られます。`privkey.pem` は暗号化されていません。保存先を信頼できないユーザーが書き換えられないようにしてください。Linux では鍵を `0600` で作成するため、鍵を読む Web サーバーと同じアカウントで `certpull` を実行してください。
 
@@ -42,7 +42,38 @@ certpull --config certpull.toml
 
 新しいバックアップを公開できていて、退避した旧世代の削除だけに失敗した場合は、警告を出して更新を続けます。この場合やバックアップの入れ替えが中断した場合は、旧世代のファイルが `.certpull-backup-previous/` に残ることがあります。次の証明書更新時に復旧や片付けを行うため、このディレクトリや `.certpull-backup-staging/` を手動で変更しないでください。同じ保存先に対して `certpull` を同時に実行しないでください。
 
-現行ファイルの置き換えが途中で失敗した場合、次の更新では同じシリアル番号のバックアップを上書きしません。ファイルが新旧混在している可能性があるため、Web サーバーの再読み込みは `certpull` が正常終了した後に行ってください。
+現行ファイルの置き換えが途中で失敗した場合、次の更新では同じシリアル番号のバックアップを上書きしません。ファイルが新旧混在している可能性があるため、手動で Web サーバーに反映する場合も、一式の保存が成功してから行ってください。
+
+### 保存後に Web サーバーへ反映する
+
+既定では保存だけを行います。有効にするには `[web_server]` を追加してください。次は Linux の nginx の例です。
+
+```toml
+[web_server]
+kind = "nginx"
+service = "nginx.service"
+# action = "reload"
+# binary = "/usr/sbin/nginx"
+```
+
+| 項目 | 環境変数 | 説明 |
+| --- | --- | --- |
+| `web_server.kind` | `CERTPULL_WEB_SERVER__KIND` | 必須。`nginx` または `apache`。 |
+| `web_server.service` | `CERTPULL_WEB_SERVER__SERVICE` | 必須。Linux の systemd サービス名、または Windows の内部サービス名（表示名ではない）。 |
+| `web_server.action` | `CERTPULL_WEB_SERVER__ACTION` | Linux は `reload`（既定）または `restart`。Windows は `restart` のみ。 |
+| `web_server.binary` | `CERTPULL_WEB_SERVER__BINARY` | 設定検証用の実行ファイル。Linux で省略すると `PATH` から `nginx` または `apachectl` を探します。Windows は `nginx.exe` または `httpd.exe` への絶対パスが必要です。 |
+
+Web サーバーが実際に使う設定で、証明書と鍵が `output_dir` 内の PEM を参照することを確認してください。検証は Linux では `nginx -t` または `apachectl configtest`、Windows では `nginx.exe -t` または `httpd.exe -t` です。Windows の nginx の検証は実行ファイルの親ディレクトリで行います。標準とは異なる設定ファイルを使うサービスでは、この検証コマンドが同じ設定を読むことを事前に確認してください。
+
+設定検証を実行できることと、サービスを操作できることは別の条件です。定期実行を有効にする前に、実際に使うアカウントと権限で設定検証コマンドが成功することを確認してください。検証には、設定や PEM の読み取りに加え、サーバーによってはログや PID ファイルの場所へのアクセスも必要です。
+
+Linux では対象のシステムサービスを `systemctl` で非対話的に操作できる権限、Windows では状態照会・停止・開始の権限が必要です。権限を委譲する場合は対象サービスと必要な操作に絞ってください。Windows の nginx は、あらかじめ Windows サービスとして登録する必要があります。設定ファイル、環境、検証用実行ファイル、Linux の `PATH` は、信頼できないユーザーが変更できないようにしてください。
+
+設定検証の期限は 30 秒、サービス操作の通常の期限は 120 秒です。Windows で停止要求を送った後に 120 秒を超えた場合は、起動に向けて最大 30 秒だけ処理を続けます。起動できても終了コードは非ゼロです。
+
+検証やサービス操作が失敗しても、保存済みの PEM は元に戻しません。次回にシリアル番号が一致すれば終了コード `0` になり、自動では再試行しません。スケジューラで失敗した実行を通知するようにし、原因を直したら設定を手動で検証してからサービスを操作してください。たとえば Linux の nginx なら `nginx -t` の後に `systemctl reload nginx.service`、Windows なら対象サービスを確認してから `Restart-Service -Name 'Apache2.4'` を実行します。停止済みの Windows サービスは `Start-Service` で起動してください。検証コマンドの出力は `certpull` のログには含まれません。
+
+通常は PEM を残したまま手動で復旧してください。どうしても ACM から取得し直す必要がある場合は、メンテナンス時間帯に定期実行を止め、現行の一式を保護された場所に控えてから `cert.pem` を保存先の外に退避し、`certpull` を再実行します。実行が成功するまで `cert.pem` がない状態になり、`ExportCertificate` の呼び出しも増えます。
 
 ## IAM の最小権限
 
@@ -72,7 +103,9 @@ certpull --config certpull.toml
 
 ### Linux: systemd timer
 
-[`certpull.service`](examples/systemd/certpull.service) と [`certpull.timer`](examples/systemd/certpull.timer) は、ユーザー単位で毎日午前3時（ホストのローカル時刻）に起動する例です。`certpull` を `/usr/local/bin/certpull` に、編集した TOML を `$HOME/.config/certpull/certpull.toml` に配置します。別の場所に置く場合は `certpull.service` の `ExecStart` を変更してください。
+#### 証明書の保存のみ: ユーザー単位
+
+[`certpull.service`](examples/systemd/certpull.service) と [`certpull.timer`](examples/systemd/certpull.timer) は、`web_server` を設定せずに、ユーザー単位で毎日午前3時（ホストのローカル時刻）に起動する例です。`certpull` を `/usr/local/bin/certpull` に、編集した TOML を `$HOME/.config/certpull/certpull.toml` に配置します。別の場所に置く場合は `certpull.service` の `ExecStart` を変更してください。
 
 リポジトリのルートで、実行アカウントとして次のコマンドを実行します。
 
@@ -86,11 +119,29 @@ systemctl --user is-enabled certpull.timer
 
 起動時刻を確認してから `systemctl --user start certpull.timer` でタイマーを開始します。`Persistent=true` のため、タイマーを再開したときに前回の予定時刻を過ぎていれば、すぐに実行されることがあります。ログは `journalctl --user -u certpull.service` で確認できます。ログアウト中もタイマーを動かす場合は、管理者に実行アカウントの linger 設定を確認してください。
 
+#### Web サーバーへの反映も行う: システム単位
+
+[`system/certpull.service`](examples/systemd/system/certpull.service) と [`system/certpull.timer`](examples/systemd/system/certpull.timer) は、root で毎日午前3時に起動する例です。root が管理する `/usr/local/bin/certpull` と `/etc/certpull/certpull.toml` を使います。TOML には `[web_server]` と絶対パスの `output_dir` を設定し、所有者を root、権限を `0600` にします。`web_server.binary` を指定する場合は、root が管理する実行ファイルへの絶対パスを使ってください。
+
+切り替える場合は、先に元の実行アカウントで `systemctl --user disable --now certpull.timer` を実行し、ユーザー単位の `certpull.service` が実行中でないことを確認します。両方のタイマーを同時に有効にしないでください。
+
+```sh
+# 編集済みの certpull.toml を新規に配置する場合
+sudo install -d -m 0755 -o root -g root /etc/certpull
+sudo install -m 0600 -o root -g root certpull.toml /etc/certpull/certpull.toml
+
+# リポジトリのルートから、システム単位の例を配置する
+sudo install -m 0644 -o root -g root examples/systemd/system/certpull.service examples/systemd/system/certpull.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+有効化する前に、root で設定検証が成功し、システムサービスの実行環境から AWS に認証でき、保存先に書き込めることを確認してください。Web サーバー側では保存された PEM を読めることも確認します。準備ができたら `sudo systemctl enable certpull.timer` で有効にし、`sudo systemctl start certpull.timer` で開始します。こちらも `Persistent=true` のため、開始直後に実行されることがあります。結果は `sudo journalctl -u certpull.service` で確認します。
+
 ### Windows: タスク スケジューラ
 
 [`examples/windows/certpull.toml`](examples/windows/certpull.toml) を `C:\ProgramData\certpull\certpull.toml` にコピーし、リージョン、ARN、保存先を環境に合わせて変更します。実行アカウントには保存先への書き込み権限が必要です。`certpull.exe` の既定の配置先は `C:\Program Files\certpull\certpull.exe` です。
 
-[`register-certpull-task.ps1`](examples/windows/register-certpull-task.ps1) は、毎日午前3時（ホストのローカル時刻）に、現在のアカウントで実行するタスクを無効な状態で登録します。実行アカウントで PowerShell を開き、リポジトリのルートで実行してください。別の場所に配置した場合は、`-Exe` と `-Config` に絶対パスを指定します。
+[`register-certpull-task.ps1`](examples/windows/register-certpull-task.ps1) は、毎日午前3時（ホストのローカル時刻）に、現在のアカウントで実行するタスクを無効な状態で登録します。既定の実行レベルは `Limited` です。別の場所に配置した場合は、`-Exe` と `-Config` に絶対パスを指定します。以下はリポジトリのルートから実行します。
 
 ```powershell
 # 登録せずに動作を確認する
@@ -100,5 +151,15 @@ systemctl --user is-enabled certpull.timer
 .\examples\windows\register-certpull-task.ps1
 Get-ScheduledTask -TaskName certpull
 ```
+
+`[web_server]` を使い、管理者の権限で設定検証やサービス操作を行う場合は、実行アカウントで PowerShell を「管理者として実行」し、代わりに次のコマンドで登録します。`-Elevated` はタスクの実行レベルを `Highest` にする指定で、アカウント自体に管理者権限を付与するものではありません。対象サービスの照会・停止・開始権限と設定検証に必要な権限を実行アカウントに委譲済みなら、`Limited` のまま使えます。
+
+```powershell
+.\examples\windows\register-certpull-task.ps1 -Elevated -WhatIf
+.\examples\windows\register-certpull-task.ps1 -Elevated
+(Get-ScheduledTask -TaskName certpull).Principal.RunLevel
+```
+
+昇格したタスクでは、`certpull.exe`、TOML、検証用実行ファイルを一般ユーザーが書き換えられないようにします。有効化する前に、タスクと同じアカウント・実行レベルで、設定検証、AWS 認証、保存先への書き込みを確認してください。
 
 登録内容を確認してから `Enable-ScheduledTask -TaskName certpull` で有効にします。この例では実行アカウントがログオンしている間だけ起動します。ログオフ中にも動かす場合は、タスクのプロパティで「ユーザーがログオンしているかどうかにかかわらず実行する」を設定し、その実行環境で AWS の認証と保存先へのアクセスができることを確認してください。終了コードは `(Get-ScheduledTaskInfo -TaskName certpull).LastTaskResult` で確認できます。

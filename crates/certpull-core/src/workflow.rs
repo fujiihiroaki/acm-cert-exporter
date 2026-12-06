@@ -24,10 +24,17 @@ pub trait CertificateStore: Send + Sync {
     ) -> impl Future<Output = Result<(), ExportError>> + Send;
 }
 
-/// 1 回分の更新確認を行い、更新が必要な場合にだけ証明書一式を保存する。
+/// 新しい証明書一式を保存した後の設定検証とサービス操作。未設定なら何もしない。
+pub trait ServiceRestarter: Send + Sync {
+    fn verify_config(&self) -> impl Future<Output = Result<(), ExportError>> + Send;
+    fn apply(&self) -> impl Future<Output = Result<(), ExportError>> + Send;
+}
+
+/// 必要な場合だけ証明書一式を保存し、設定されていればサービスに反映する。
 pub async fn run(
     source: &impl CertificateSource,
     store: &impl CertificateStore,
+    restarter: &impl ServiceRestarter,
 ) -> Result<Outcome, ExportError> {
     let info = source.describe().await?;
     if info.status != CertStatus::Issued {
@@ -49,6 +56,8 @@ pub async fn run(
         source.export(&passphrase).await?
     };
     store.write_all(exported).await?;
+    restarter.verify_config().await?;
+    restarter.apply().await?;
     Ok(Outcome::Exported)
 }
 
@@ -78,8 +87,14 @@ fn same_serial(left: &str, right: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SecretPem;
-    use std::{io, sync::Mutex};
+    use crate::{CommandFailure, RestartAction, SecretPem};
+    use std::{
+        io,
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
     use zeroize::Zeroizing;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,8 +103,10 @@ mod tests {
         Read,
         Export,
         Write,
+        Verify,
+        Apply,
     }
-    use Call::{Describe, Export, Read, Write};
+    use Call::{Apply, Describe, Export, Read, Verify, Write};
 
     struct Mock {
         serial: Option<&'static str>,
@@ -97,6 +114,7 @@ mod tests {
         exportable: bool,
         fail_at: Option<Call>,
         calls: Mutex<Vec<Call>>,
+        saved: AtomicBool,
     }
 
     impl Default for Mock {
@@ -107,6 +125,7 @@ mod tests {
                 exportable: true,
                 fail_at: None,
                 calls: Mutex::new(Vec::new()),
+                saved: AtomicBool::new(false),
             }
         }
     }
@@ -158,7 +177,12 @@ mod tests {
             if self.record(Read) {
                 return Err(ExportError::ReadCurrent(io::Error::other("read failed")));
             }
-            Ok(self.serial.map(String::from))
+            let serial = if self.saved.load(Ordering::Relaxed) {
+                Some("80:ab")
+            } else {
+                self.serial
+            };
+            Ok(serial.map(String::from))
         }
 
         async fn write_all(&self, cert: ExportedCertificate) -> Result<(), ExportError> {
@@ -170,6 +194,42 @@ mod tests {
             assert_eq!(cert.certificate, "new leaf\n");
             assert_eq!(cert.chain, "new chain\n");
             assert!(cert.private_key.expose_bytes() == b"synthetic key");
+            self.saved.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    impl ServiceRestarter for Mock {
+        async fn verify_config(&self) -> Result<(), ExportError> {
+            if self.record(Verify) {
+                return Err(ExportError::ConfigTest {
+                    service: "nginx".into(),
+                    detail: CommandFailure::Exited(Some(1)),
+                });
+            }
+            Ok(())
+        }
+
+        async fn apply(&self) -> Result<(), ExportError> {
+            if self.record(Apply) {
+                return Err(ExportError::Restart {
+                    service: "nginx".into(),
+                    action: RestartAction::Reload,
+                    detail: CommandFailure::TimedOut,
+                });
+            }
+            Ok(())
+        }
+    }
+
+    struct NoopRestarter;
+
+    impl ServiceRestarter for NoopRestarter {
+        async fn verify_config(&self) -> Result<(), ExportError> {
+            Ok(())
+        }
+
+        async fn apply(&self) -> Result<(), ExportError> {
             Ok(())
         }
     }
@@ -181,7 +241,7 @@ mod tests {
                 serial: Some(serial),
                 ..Mock::default()
             };
-            assert_eq!(run(&mock, &mock).await.unwrap(), Outcome::Unchanged);
+            assert_eq!(run(&mock, &mock, &mock).await.unwrap(), Outcome::Unchanged);
             mock.assert_calls(&[Describe, Read]);
         }
     }
@@ -196,20 +256,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn different_serial_exports_and_writes() {
+    async fn saving_without_restart_does_not_operate_a_service() {
         let mock = Mock::default();
-        assert_eq!(run(&mock, &mock).await.unwrap(), Outcome::Exported);
+        assert_eq!(
+            run(&mock, &mock, &NoopRestarter).await.unwrap(),
+            Outcome::Exported
+        );
         mock.assert_calls(&[Describe, Read, Export, Write]);
     }
 
     #[tokio::test]
-    async fn missing_certificate_exports_and_writes() {
-        let mock = Mock {
-            serial: None,
-            ..Mock::default()
-        };
-        assert_eq!(run(&mock, &mock).await.unwrap(), Outcome::Exported);
-        mock.assert_calls(&[Describe, Read, Export, Write]);
+    async fn first_save_and_renewal_verify_and_apply_after_writing() {
+        for serial in [None, Some("80:00")] {
+            let mock = Mock {
+                serial,
+                ..Mock::default()
+            };
+            assert_eq!(run(&mock, &mock, &mock).await.unwrap(), Outcome::Exported);
+            mock.assert_calls(&[Describe, Read, Export, Write, Verify, Apply]);
+        }
+    }
+
+    #[tokio::test]
+    async fn post_save_failures_leave_the_serial_saved_and_are_not_retried() {
+        for failure in [Verify, Apply] {
+            let mock = Mock {
+                fail_at: Some(failure),
+                ..Mock::default()
+            };
+            let err = run(&mock, &mock, &mock).await.unwrap_err();
+            let mut calls = vec![Describe, Read, Export, Write, Verify];
+            if failure == Verify {
+                assert!(matches!(err, ExportError::ConfigTest { .. }));
+            } else {
+                assert!(matches!(err, ExportError::Restart { .. }));
+                calls.push(Apply);
+            }
+            mock.assert_calls(&calls);
+            assert_eq!(run(&mock, &mock, &mock).await.unwrap(), Outcome::Unchanged);
+            calls.extend([Describe, Read]);
+            mock.assert_calls(&calls);
+        }
     }
 
     #[tokio::test]
@@ -219,7 +306,7 @@ mod tests {
             ..Mock::default()
         };
         assert!(matches!(
-            run(&mock, &mock).await,
+            run(&mock, &mock, &mock).await,
             Err(ExportError::NotIssued(CertStatus::PendingValidation))
         ));
         mock.assert_calls(&[Describe]);
@@ -232,7 +319,7 @@ mod tests {
             ..Mock::default()
         };
         assert!(matches!(
-            run(&mock, &mock).await,
+            run(&mock, &mock, &mock).await,
             Err(ExportError::NotExportable)
         ));
         mock.assert_calls(&[Describe]);
@@ -245,7 +332,7 @@ mod tests {
                 fail_at: Some(failure),
                 ..Mock::default()
             };
-            let result = run(&mock, &mock).await;
+            let result = run(&mock, &mock, &mock).await;
             match failure {
                 Describe => {
                     assert!(matches!(result, Err(ExportError::Aws { .. })));
@@ -259,7 +346,7 @@ mod tests {
                     assert!(matches!(result, Err(ExportError::KeyDecrypt)));
                     mock.assert_calls(&[Describe, Read, Export]);
                 }
-                Write => unreachable!(),
+                _ => unreachable!(),
             }
         }
     }
@@ -270,7 +357,7 @@ mod tests {
             fail_at: Some(Write),
             ..Mock::default()
         };
-        let error = run(&mock, &mock).await.unwrap_err();
+        let error = run(&mock, &mock, &mock).await.unwrap_err();
         assert!(matches!(
             error,
             ExportError::Write(source) if source.kind() == io::ErrorKind::PermissionDenied

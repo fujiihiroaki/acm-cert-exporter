@@ -10,7 +10,7 @@ use std::{fmt, io};
 pub use pem::certificate_serial;
 pub use secret::{Passphrase, SecretPem};
 pub use storage::{FileKind, StorageOperations, save_certificate};
-pub use workflow::{CertificateSource, CertificateStore, run};
+pub use workflow::{CertificateSource, CertificateStore, ServiceRestarter, run};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CertStatus {
@@ -54,6 +54,49 @@ pub enum Outcome {
     Exported,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartAction {
+    Reload,
+    Restart,
+}
+
+impl RestartAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reload => "reload",
+            Self::Restart => "restart",
+        }
+    }
+}
+
+impl fmt::Display for RestartAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(thiserror::Error)]
+pub enum CommandFailure {
+    #[error("プロセスを起動できません (終了コードなし)")]
+    Spawn(#[source] io::Error),
+    #[error("プロセスの終了を待機できません (終了コードなし)")]
+    Wait(#[source] io::Error),
+    #[error("終了コード {}", .0.map_or_else(|| "なし (シグナルにより終了)".into(), |code| code.to_string()))]
+    Exited(Option<i32>),
+    #[error("タイムアウト (終了コードなし)")]
+    TimedOut,
+    #[error("サービス制御に失敗しました: {operation} (OS エラーコード {code})")]
+    Service { operation: &'static str, code: i32 },
+    #[error("サービス制御に失敗しました: SERVICE_RUNNING (サービス固有エラーコード {code})")]
+    ServiceSpecific { code: u32 },
+}
+
+impl fmt::Debug for CommandFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
 #[derive(thiserror::Error)]
 pub enum ExportError {
     #[error("証明書は発行済みではありません: {0:?}")]
@@ -81,6 +124,19 @@ pub enum ExportError {
     Write(#[source] io::Error),
     #[error("秘密鍵の権限の制限に失敗しました")]
     Permission(#[source] io::Error),
+    #[error("Web サーバーの設定検証に失敗しました: {service}: {detail}")]
+    ConfigTest {
+        service: String,
+        #[source]
+        detail: CommandFailure,
+    },
+    #[error("Web サーバーの {action} に失敗しました: {service}: {detail}")]
+    Restart {
+        service: String,
+        action: RestartAction,
+        #[source]
+        detail: CommandFailure,
+    },
 }
 
 impl fmt::Debug for ExportError {
@@ -102,6 +158,15 @@ mod tests {
             ExportError::Backup(io::Error::other(marker)),
             ExportError::Write(io::Error::other(marker)),
             ExportError::Permission(io::Error::other(marker)),
+            ExportError::ConfigTest {
+                service: "nginx".into(),
+                detail: CommandFailure::Spawn(io::Error::other(marker)),
+            },
+            ExportError::Restart {
+                service: "nginx".into(),
+                action: RestartAction::Restart,
+                detail: CommandFailure::Wait(io::Error::other(marker)),
+            },
         ];
         for error in errors {
             assert!(!error.to_string().contains(marker));
