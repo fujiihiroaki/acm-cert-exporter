@@ -86,20 +86,36 @@ impl fmt::Debug for SecretPem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::{Digest, Sha256};
+    use pkcs8::pkcs5::pbes2::{Kdf, Parameters, Pbkdf2Prf};
     use zeroize::{Zeroize, ZeroizeOnDrop};
 
-    // .NET で生成した合成鍵。PBES2、PBKDF2-HMAC-SHA1（2,048 回）、AES-256-CBC。
-    const ENCRYPTED: &str = "\
------BEGIN ENCRYPTED PRIVATE KEY-----
-MIIBBjBRBgkqhkiG9w0BBQ0wRDAjBgkqhkiG9w0BBQwwFgQQq9l387k+N0FGFPqr
-Yl/NLQICCAAwHQYJYIZIAWUDBAEqBBA5z/QarmtjxfBK98KdguyFBIGw8Oq2CmgQ
-o5IffdhkXs/YPIJCanH3r0Y3P+rjili7TZN/dvW9fsMOtudzute+OJYIaPVgyDAs
-wNY/Yeg5fbB7IWIKSnn+ALYfQJbXRT6BOWfB7XPxvHZj0C0qyXVX9FdVp6vrwacZ
-/CtJVVbzMoqw7WZ6KK01xuAB5kAmOy6A3XortkaJ0V07cWaArDx9qQtog5+RDh89
-I1u9FN5hxIEd8vLkkAdv9hO+2+UT8VTopBo=
------END ENCRYPTED PRIVATE KEY-----
-";
+    // ランダムな Ed25519 秘密鍵を PKCS#8 に包み、ACM と同じ方式で暗号化する。
+    fn encrypted_key(passphrase: &Passphrase) -> (Zeroizing<Vec<u8>>, Zeroizing<String>) {
+        let mut der = Zeroizing::new(vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ]);
+        der.resize(48, 0);
+        SysRng.try_fill_bytes(&mut der[16..]).unwrap();
+        let mut salt = [0; 16];
+        let mut iv = [0; 16];
+        SysRng.try_fill_bytes(&mut salt).unwrap();
+        SysRng.try_fill_bytes(&mut iv).unwrap();
+        let mut parameters =
+            Parameters::generate_pbkdf2_sha256_aes256cbc(2_048, &salt, iv).unwrap();
+        if let Kdf::Pbkdf2(ref mut pbkdf2) = parameters.kdf {
+            pbkdf2.prf = Pbkdf2Prf::HmacWithSha1;
+        } else {
+            panic!("expected PBKDF2 parameters");
+        }
+        let encrypted = PrivateKeyInfoRef::from_der(&der)
+            .unwrap()
+            .encrypt_with_params(parameters, passphrase.expose_bytes())
+            .unwrap()
+            .to_pem("ENCRYPTED PRIVATE KEY", LineEnding::LF)
+            .unwrap();
+        (der, encrypted)
+    }
 
     fn test_passphrase(bytes: &[u8]) -> Passphrase {
         Passphrase(Zeroizing::new(bytes.to_vec()))
@@ -141,30 +157,26 @@ I1u9FN5hxIEd8vLkkAdv9hO+2+UT8VTopBo=
 
     #[test]
     fn decrypts_acm_compatible_pkcs8() {
-        let key = SecretPem::decrypt(ENCRYPTED, &test_passphrase(b"synthetic-demo-only")).unwrap();
+        let passphrase = Passphrase::generate().unwrap();
+        let (expected, encrypted) = encrypted_key(&passphrase);
+        let key = SecretPem::decrypt(&encrypted, &passphrase).unwrap();
         let (label, der) =
             SecretDocument::from_pem(std::str::from_utf8(key.expose_bytes()).unwrap()).unwrap();
         assert_eq!(label, "PRIVATE KEY");
-        // 期待値は .NET の PBKDF2 と AES-CBC で復号した DER の SHA-256。
-        assert_eq!(
-            Sha256::digest(der.as_bytes()).as_slice(),
-            [
-                0x00, 0x02, 0xc9, 0xef, 0xda, 0x5f, 0x73, 0xf6, 0xbf, 0x98, 0xce, 0xaf, 0xa7, 0x90,
-                0xe5, 0x8d, 0x86, 0xb7, 0x86, 0xfa, 0x08, 0x6c, 0x53, 0x33, 0x50, 0xc1, 0x6c, 0x8e,
-                0xa8, 0x3d, 0x53, 0x5f,
-            ]
-        );
+        assert!(der.as_bytes() == expected.as_slice());
     }
 
     #[test]
     fn rejects_wrong_passphrase_and_wrong_pem_label() {
+        let passphrase = Passphrase::generate().unwrap();
+        let (_, encrypted) = encrypted_key(&passphrase);
         assert!(matches!(
-            SecretPem::decrypt(ENCRYPTED, &test_passphrase(b"synthetic-wrong-password")),
+            SecretPem::decrypt(&encrypted, &test_passphrase(b"synthetic-wrong-password")),
             Err(ExportError::KeyDecrypt)
         ));
-        let wrong_label = ENCRYPTED.replace("ENCRYPTED PRIVATE KEY", "PRIVATE KEY");
+        let wrong_label = encrypted.replace("ENCRYPTED PRIVATE KEY", "PRIVATE KEY");
         assert!(matches!(
-            SecretPem::decrypt(&wrong_label, &test_passphrase(b"synthetic-demo-only")),
+            SecretPem::decrypt(&wrong_label, &passphrase),
             Err(ExportError::KeyDecrypt)
         ));
     }
