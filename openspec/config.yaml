@@ -1,0 +1,56 @@
+schema: spec-driven
+
+context: |
+  言語：日本語
+  すべての成果物は日本語で作成してください。
+  ただし、以下は英語のままにすること。
+  - "API", "REST", "GraphQL" のようなテクニカルターム
+  - コードの例やファイルパス
+  - OpenSpec の構造キーワード
+    (`## ADDED Requirements`, `### Requirement:`, `#### Scenario:`,
+    `WHEN` / `THEN`, `SHALL` / `MUST`)
+
+  Tech stack:
+    - Rust (Edition 2024)
+    - 非同期ランタイム: tokio
+    - シリアライズ: serde / serde_json
+    - エラー: ライブラリ crate は thiserror、バイナリ crate は anyhow
+    - ログ/トレース: tracing, tracing-subscriber
+    - 設定: config + 環境変数
+
+  Architectural Policy:
+    - Cargo Workspace構成を採用し、ドメインロジックは独立したクレートに分離する
+    - unwrap() や expect() のプロダクションコードでの使用を禁止し、Result型で適切に伝播する
+
+
+rules:
+  proposal:
+    - 影響を受ける crate を明記する
+    - 破壊的変更（pub API・DB スキーマ・CLI 引数）の有無を明記する
+    - 新しい依存 crate を追加する場合は、名前・用途・ライセンスを記載する
+
+  specs:
+    - 要件は SHALL / MUST で記述し、各要件に最低1つの Scenario（WHEN/THEN）を付ける
+    - エラー時の挙動（返す HTTP ステータスとエラー型）をシナリオに含める
+    - 性能要件がある場合は数値で書く（例： p95 < 100ms）
+
+  design:
+    - 追加・変更する主要な型（struct / enum / trait）のシグネチャを記載する
+    - エラー型の設計（thiserror の variant）を記載する
+    - 所有権・ライフタイム・Send/Sync 制約が関係する場合は方針を説明する
+    - feature flag を使う場合は Cargo.toml の [features] の変更案を示す
+
+  tasks:
+    - タスクは crate 単位でまとめ、依存順（domain → infra → api）に並べる
+    - 各タスクグループの最後に「cargo test -p <crate>」の確認タスクを入れる
+    - 最終タスクに cargo fmt --check, cargo clippy -- -D warnings, cargo test を含める
+
+operations:
+  apply:
+    guidance:
+      - コード変更後は必ず `cargo check` と `cargo test` を実行してパスすることを確認する
+      - Clippyの警告（`cargo clippy -- -D warnings`）をゼロに保つ
+
+  archive:
+    guidance:
+      - アーカイブ前に `openspec validate --strict` がエラーなく完了することを確認する

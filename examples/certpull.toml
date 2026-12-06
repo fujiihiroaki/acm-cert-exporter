@@ -1,0 +1,7 @@
+region = "ap-northeast-1"
+certificate_arn = "arn:aws:acm:ap-northeast-1:000000000000:certificate/01234567-0123-0123-0123-0123456789ab"
+output_dir = "./certificates"
+
+# Windows のみ。Web サーバーが certpull と別のアカウントで動く場合に指定します。
+# 例は Web サーバーが LocalSystem で動く場合。実際の実行アカウントに置き換えてください。
+# server_account = 'NT AUTHORITY\SYSTEM'

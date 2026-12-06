@@ -1,0 +1,6 @@
+[Unit]
+Description=ACM 証明書を保存する
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/certpull --config %h/.config/certpull/certpull.toml

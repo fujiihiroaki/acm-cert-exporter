@@ -1,0 +1,24 @@
+[CmdletBinding(SupportsShouldProcess)]
+param(
+    [string]$Exe = 'C:\Program Files\certpull\certpull.exe',
+    [string]$Config = 'C:\ProgramData\certpull\certpull.toml',
+    [string]$TaskName = 'certpull'
+)
+
+$ErrorActionPreference = 'Stop'
+
+$action = New-ScheduledTaskAction -Execute $Exe -Argument ('--config "{0}"' -f $Config)
+$trigger = New-ScheduledTaskTrigger -Daily -At ([datetime]::Today.AddHours(3))
+$account = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+$principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -Disable -MultipleInstances IgnoreNew
+
+if ($PSCmdlet.ShouldProcess($TaskName, 'Register disabled scheduled task')) {
+    foreach ($path in @($Exe, $Config)) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw "File not found: $path"
+        }
+    }
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
+        -Principal $principal -Settings $settings
+}
