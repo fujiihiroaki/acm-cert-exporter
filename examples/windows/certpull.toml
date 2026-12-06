@@ -5,3 +5,9 @@ output_dir = 'C:\ProgramData\certpull\certificates'
 # Web サーバーが certpull と別のアカウントで動く場合に指定します。
 # 以下は LocalSystem の例です。実際の実行アカウントに置き換えてください。
 # server_account = 'NT AUTHORITY\SYSTEM'
+
+# 保存後のサービス操作を有効にする例。サービス名と実行ファイルのパスを確認してください。
+# [web_server]
+# kind = "apache"
+# service = "Apache2.4"
+# binary = 'C:\Apache24\bin\httpd.exe'

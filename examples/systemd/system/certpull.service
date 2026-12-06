@@ -1,0 +1,9 @@
+[Unit]
+Description=ACM 証明書を保存し Web サーバーに反映する
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/bin/certpull --config /etc/certpull/certpull.toml

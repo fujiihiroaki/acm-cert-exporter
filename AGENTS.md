@@ -1,9 +1,9 @@
 # リポジトリガイドライン
 
 ## プロジェクトの現状
-本ツール `certpull` は、AWS Certificate Manager (ACM) のエクスポート可能なパブリック証明書が更新されたことを検知し、証明書、チェーン、秘密鍵をファイルとして保存します。Apache/nginx の再起動は対象外で、別の変更として扱います。
+本ツール `certpull` は、AWS Certificate Manager (ACM) のエクスポート可能なパブリック証明書が更新されたことを検知し、証明書、チェーン、秘密鍵をファイルとして保存します。設定で有効にした場合は、保存成功後に Apache/nginx の設定を検証し、サービスを再読み込みまたは再起動します。
 
-設計と要件は OpenSpec の変更 `openspec/changes/export-renewed-acm-certificate/` (proposal、design、specs) に記録しています。実装前に読み、決定事項と食い違う場合は先に変更側を更新してください。
+要件は `openspec/specs/` に、変更の設計と差分は `openspec/changes/` にあります。実装前に読み、決定事項と食い違う場合は先に変更側を更新してください。
 
 ## プロジェクト構成とモジュール配置
 - リポジトリ直下の `Cargo.toml` が、次の2つの crate をまとめる Cargo Workspace のマニフェストです。

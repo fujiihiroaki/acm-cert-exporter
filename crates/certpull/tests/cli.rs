@@ -113,6 +113,14 @@ enum Reply {
 }
 
 fn run_mock(directory: &Path, replies: &[Reply]) -> (Output, Option<Zeroizing<Vec<u8>>>) {
+    run_mock_with(directory, replies, |_| {})
+}
+
+fn run_mock_with(
+    directory: &Path,
+    replies: &[Reply],
+    configure: impl FnOnce(&mut Command),
+) -> (Output, Option<Zeroizing<Vec<u8>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -179,11 +187,11 @@ fn run_mock(directory: &Path, replies: &[Reply]) -> (Output, Option<Zeroizing<Ve
         }
         exported_passphrase
     });
-    let output = command(directory)
-        .env("AWS_ENDPOINT_URL", &endpoint)
-        .env("AWS_ENDPOINT_URL_ACM", &endpoint)
-        .output()
-        .unwrap();
+    let mut cmd = command(directory);
+    cmd.env("AWS_ENDPOINT_URL", &endpoint)
+        .env("AWS_ENDPOINT_URL_ACM", &endpoint);
+    configure(&mut cmd);
+    let output = cmd.output().unwrap();
     (output, server.join().unwrap())
 }
 
@@ -594,4 +602,256 @@ fn missing_configuration_names_fields_before_accessing_acm() {
     let log = std::str::from_utf8(&output.stderr).unwrap();
     assert!(log.contains("region, certificate_arn, output_dir"));
     assert!(!directory.path().join("certificates").exists());
+}
+
+fn enable_restart(cmd: &mut Command, binary: &Path) {
+    cmd.env("CERTPULL_WEB_SERVER__KIND", "nginx")
+        .env("CERTPULL_WEB_SERVER__SERVICE", "test-nginx")
+        .env("CERTPULL_WEB_SERVER__BINARY", binary);
+}
+
+#[test]
+fn invalid_service_settings_fail_before_contacting_acm_or_writing() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let mut cmd = command(directory.path());
+    enable_restart(&mut cmd, &directory.path().join("unused.exe"));
+    let output = cmd
+        .env("CERTPULL_WEB_SERVER__SERVICE", "-invalid")
+        .env("AWS_ENDPOINT_URL", &endpoint)
+        .env("AWS_ENDPOINT_URL_ACM", &endpoint)
+        .output()
+        .unwrap();
+    assert_ne!(output.status.code(), Some(0));
+    let log = std::str::from_utf8(&output.stderr).unwrap();
+    assert!(log.contains("web_server.service"), "{log}");
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    assert!(!directory.path().join("certificates").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn relative_web_server_binary_is_a_configuration_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let (output, _) = run_mock_with(directory.path(), &[], |cmd| {
+        enable_restart(cmd, Path::new("nginx.exe"))
+    });
+    let log = std::str::from_utf8(&output.stderr).unwrap();
+    assert!(!output.status.success());
+    assert!(
+        log.contains("web_server.binary") && log.contains("絶対パス"),
+        "{log}"
+    );
+    assert!(!directory.path().join("certificates").exists());
+}
+
+#[test]
+fn failed_config_check_keeps_saved_files_and_unchanged_run_ignores_old_marker() {
+    let directory = tempfile::tempdir().unwrap();
+    let saved = directory.path().join("certificates");
+    let binary = directory.path().join("nonexistent-nginx.exe");
+    let (output, _) = run_mock_with(
+        directory.path(),
+        &[Reply::Issued(ORIGINAL), Reply::Export(ORIGINAL)],
+        |cmd| enable_restart(cmd, &binary),
+    );
+    let log = std::str::from_utf8(&output.stderr).unwrap();
+    assert!(!output.status.success());
+    assert!(log.contains("設定検証に失敗しました: test-nginx"), "{log}");
+    assert_files(&saved, ORIGINAL);
+    assert_layout(&saved, false);
+    let before = snapshot_saved_files(&saved);
+
+    let marker = saved.join(".certpull-restart-pending");
+    fs::write(&marker, b"old marker").unwrap();
+    let (output, passphrase) = run_mock_with(directory.path(), &[Reply::Issued(ORIGINAL)], |cmd| {
+        enable_restart(cmd, &binary)
+    });
+    let log = std::str::from_utf8(&output.stderr).unwrap();
+    assert!(output.status.success(), "{log}");
+    assert!(log.contains("証明書に変更はありません"));
+    assert!(passphrase.is_none());
+    assert_saved_files_unchanged(&saved, before);
+    assert_eq!(fs::read(marker).unwrap(), b"old marker");
+}
+
+#[test]
+fn save_failure_does_not_run_the_config_check() {
+    let directory = tempfile::tempdir().unwrap();
+    let saved = directory.path().join("certificates");
+    assert_export(directory.path(), ORIGINAL);
+    let staging = saved.join(".certpull-backup-staging");
+    fs::write(staging, b"not a directory").unwrap();
+    let (output, _) = run_mock_with(
+        directory.path(),
+        &[Reply::Issued(RENEWED), Reply::Export(RENEWED)],
+        |cmd| enable_restart(cmd, &directory.path().join("nonexistent-nginx.exe")),
+    );
+    let log = std::str::from_utf8(&output.stderr).unwrap();
+    assert!(!output.status.success());
+    assert!(log.contains("証明書のバックアップに失敗しました"), "{log}");
+    assert!(!log.contains("設定検証"));
+    assert_files(&saved, ORIGINAL);
+}
+
+#[cfg(unix)]
+mod linux_restart {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn script(path: &Path, body: &str) {
+        fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn fixture(dir: &Path) {
+        const VALIDATOR: &str = r#"
+for name in cert chain fullchain privkey; do
+    test -s "certificates/$name.pem" || exit 42
+done
+printf 'check %s %s\n' "${0##*/}" "$*" >> calls
+printf 'synthetic-child-stdout\n'
+printf 'synthetic-child-stderr\n' >&2
+exit "${CHECK_STATUS:-0}"
+"#;
+        script(&dir.join("nginx"), VALIDATOR);
+        script(&dir.join("apachectl"), VALIDATOR);
+        script(&dir.join("custom nginx"), VALIDATOR);
+        script(
+            &dir.join("systemctl"),
+            r#"
+test "$#" -eq 3 && test "$2" = "--" || exit 43
+printf 'apply %s %s\n' "$1" "$3" >> calls
+exit "${SERVICE_STATUS:-0}"
+"#,
+        );
+    }
+
+    fn enable(cmd: &mut Command, directory: &Path, kind: &str) {
+        cmd.env("PATH", directory)
+            .env("CERTPULL_WEB_SERVER__KIND", kind)
+            .env("CERTPULL_WEB_SERVER__SERVICE", "web@prod.service");
+    }
+
+    #[test]
+    fn signaled_config_check_reports_why_it_has_no_exit_code() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        fixture(dir);
+        script(
+            &dir.join("nginx"),
+            "printf 'check\\n' >> calls; kill -TERM \"$$\"",
+        );
+        let (output, _) = run_mock_with(
+            dir,
+            &[Reply::Issued(ORIGINAL), Reply::Export(ORIGINAL)],
+            |cmd| enable(cmd, dir, "nginx"),
+        );
+        let log = std::str::from_utf8(&output.stderr).unwrap();
+        assert!(!output.status.success());
+        assert!(
+            log.contains("設定検証に失敗しました: web@prod.service"),
+            "{log}"
+        );
+        assert!(log.contains("シグナルにより終了"), "{log}");
+        assert_eq!(fs::read_to_string(dir.join("calls")).unwrap(), "check\n");
+        assert_files(&dir.join("certificates"), ORIGINAL);
+    }
+
+    #[test]
+    fn fresh_certificate_is_checked_before_reload_or_restart() {
+        for (kind, check, arg, action, custom) in [
+            ("nginx", "nginx", "-t", "reload", false),
+            ("apache", "apachectl", "configtest", "restart", false),
+            ("nginx", "custom nginx", "-t", "reload", true),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let dir = directory.path();
+            fixture(dir);
+            let (output, _) = run_mock_with(
+                dir,
+                &[Reply::Issued(ORIGINAL), Reply::Export(ORIGINAL)],
+                |cmd| {
+                    enable(cmd, dir, kind);
+                    if action == "restart" {
+                        cmd.env("CERTPULL_WEB_SERVER__ACTION", action);
+                    }
+                    if custom {
+                        cmd.env("CERTPULL_WEB_SERVER__BINARY", dir.join(check));
+                    }
+                },
+            );
+            let log = std::str::from_utf8(&output.stderr).unwrap();
+            assert!(output.status.success(), "{log}");
+            assert!(
+                log.contains("Web サーバーのサービス操作が完了しました"),
+                "{log}"
+            );
+            assert!(
+                log.contains("web@prod.service") && log.contains(action),
+                "{log}"
+            );
+            assert!(!log.contains("synthetic-child"));
+            assert!(output.stdout.is_empty());
+            assert_eq!(
+                fs::read_to_string(dir.join("calls")).unwrap(),
+                format!("check {check} {arg}\napply {action} web@prod.service\n")
+            );
+            assert_files(&dir.join("certificates"), ORIGINAL);
+        }
+    }
+
+    #[test]
+    fn failed_check_or_service_operation_is_not_retried_for_the_same_serial() {
+        for (var, expected_order, expected_log) in [
+            ("CHECK_STATUS", "check nginx -t\n", "設定検証に失敗しました"),
+            (
+                "SERVICE_STATUS",
+                "check nginx -t\napply reload web@prod.service\n",
+                "reload に失敗しました",
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let dir = directory.path();
+            let saved = dir.join("certificates");
+            fixture(dir);
+            let (output, _) = run_mock_with(
+                dir,
+                &[Reply::Issued(ORIGINAL), Reply::Export(ORIGINAL)],
+                |cmd| {
+                    enable(cmd, dir, "nginx");
+                    cmd.env(var, "17");
+                },
+            );
+            let log = std::str::from_utf8(&output.stderr).unwrap();
+            assert!(!output.status.success());
+            assert!(
+                log.contains(expected_log)
+                    && log.contains("web@prod.service")
+                    && log.contains("終了コード 17"),
+                "{log}"
+            );
+            assert!(!log.contains("synthetic-child"));
+            assert!(output.stdout.is_empty());
+            assert_eq!(
+                fs::read_to_string(dir.join("calls")).unwrap(),
+                expected_order
+            );
+            assert_files(&saved, ORIGINAL);
+            let before = snapshot_saved_files(&saved);
+
+            let (output, passphrase) = run_mock_with(dir, &[Reply::Issued(ORIGINAL)], |cmd| {
+                enable(cmd, dir, "nginx")
+            });
+            assert!(output.status.success());
+            assert!(passphrase.is_none());
+            assert_saved_files_unchanged(&saved, before);
+            assert_eq!(
+                fs::read_to_string(dir.join("calls")).unwrap(),
+                expected_order
+            );
+        }
+    }
 }

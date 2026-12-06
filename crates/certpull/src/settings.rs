@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
+use certpull_core::RestartAction;
 use config::{Config, Environment, File, FileFormat};
 use serde::Deserialize;
 
@@ -8,6 +9,7 @@ pub(crate) struct Settings {
     pub(crate) region: String,
     pub(crate) certificate_arn: String,
     pub(crate) output_dir: PathBuf,
+    pub(crate) web_server: Option<WebServerSettings>,
     #[cfg(windows)]
     pub(crate) server_account: Option<String>,
 }
@@ -17,8 +19,114 @@ struct RawSettings {
     region: Option<String>,
     certificate_arn: Option<String>,
     output_dir: Option<String>,
+    web_server: Option<RawWebServer>,
     #[cfg(windows)]
     server_account: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServerKind {
+    Apache,
+    Nginx,
+}
+
+#[derive(Debug)]
+pub(crate) struct WebServerSettings {
+    pub(crate) kind: ServerKind,
+    pub(crate) service: String,
+    pub(crate) action: RestartAction,
+    pub(crate) binary: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct RawWebServer {
+    kind: Option<String>,
+    service: Option<String>,
+    action: Option<String>,
+    binary: Option<String>,
+}
+
+fn trimmed(value: &Option<String>) -> Option<&str> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+impl RawWebServer {
+    fn validate(self) -> Result<WebServerSettings> {
+        let kind = trimmed(&self.kind);
+        let service = trimmed(&self.service);
+        let binary = trimmed(&self.binary);
+        let mut missing = Vec::new();
+        if kind.is_none() {
+            missing.push("web_server.kind");
+        }
+        if service.is_none() {
+            missing.push("web_server.service");
+        }
+        #[cfg(windows)]
+        if binary.is_none() {
+            missing.push("web_server.binary");
+        }
+        if !missing.is_empty() {
+            bail!("必須の設定項目がありません: {}", missing.join(", "));
+        }
+        let kind = match kind {
+            Some("apache") => ServerKind::Apache,
+            Some("nginx") => ServerKind::Nginx,
+            _ => bail!("web_server.kind は apache または nginx を指定してください"),
+        };
+        let service = service
+            .filter(|name| {
+                !name.starts_with('-')
+                    && name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"_.@:-".contains(&c))
+            })
+            .ok_or_else(|| anyhow!("web_server.service に無効なサービス名が指定されました"))?;
+        let action = match self.action.as_deref().map(str::trim) {
+            #[cfg(unix)]
+            None | Some("reload") => RestartAction::Reload,
+            #[cfg(windows)]
+            Some("reload") => bail!("Windows では web_server.action に reload を指定できません"),
+            #[cfg(windows)]
+            None => RestartAction::Restart,
+            Some("restart") => RestartAction::Restart,
+            _ => bail!("web_server.action に無効な操作が指定されました"),
+        };
+        #[cfg(unix)]
+        let binary = match (binary, self.binary.is_some(), kind) {
+            (Some(path), _, _) => PathBuf::from(path),
+            (None, true, _) => bail!("web_server.binary に空のパスは指定できません"),
+            (None, false, ServerKind::Apache) => PathBuf::from("apachectl"),
+            (None, false, ServerKind::Nginx) => PathBuf::from("nginx"),
+        };
+        #[cfg(windows)]
+        let binary = {
+            let path = binary
+                .map(Path::new)
+                .filter(|path| {
+                    path.is_absolute()
+                        && path
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                })
+                .ok_or_else(|| {
+                    anyhow!("web_server.binary に .exe ファイルへの絶対パスを指定してください")
+                })?;
+            path.to_path_buf()
+        };
+        if binary.as_os_str().as_encoded_bytes().contains(&0) {
+            bail!("web_server.binary に無効なパスが指定されました");
+        }
+        Ok(WebServerSettings {
+            kind,
+            service: service.into(),
+            action,
+            binary,
+        })
+    }
 }
 
 fn environment() -> Environment {
@@ -42,12 +150,6 @@ fn load_with_environment(path: &Path, env: Environment) -> Result<Settings> {
         })?
         .try_deserialize()
         .map_err(|_| anyhow!("設定項目には文字列を指定してください"))?;
-    fn trimmed(value: &Option<String>) -> Option<&str> {
-        value
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    }
     match (
         trimmed(&raw.region),
         trimmed(&raw.certificate_arn),
@@ -57,6 +159,7 @@ fn load_with_environment(path: &Path, env: Environment) -> Result<Settings> {
             region: region.into(),
             certificate_arn: certificate_arn.into(),
             output_dir: PathBuf::from(output_dir),
+            web_server: raw.web_server.map(RawWebServer::validate).transpose()?,
             #[cfg(windows)]
             server_account: trimmed(&raw.server_account).map(str::to_owned),
         }),
@@ -141,5 +244,138 @@ mod tests {
     fn malformed_toml_does_not_expose_source_text() {
         let error = from_toml("region = 'synthetic-secret", &[]).err().unwrap();
         assert!(!format!("{error:?}").contains("synthetic-secret"));
+    }
+
+    const BASE: &str = "region = 'test-region'\ncertificate_arn = 'test-arn'\noutput_dir = 'out'\n";
+
+    #[test]
+    fn shipped_examples_load_with_the_optional_section_disabled_or_enabled() {
+        #[cfg(unix)]
+        let example = include_str!("../../../examples/certpull.toml");
+        #[cfg(windows)]
+        let example = include_str!("../../../examples/windows/certpull.toml");
+
+        assert!(from_toml(example, &[]).unwrap().web_server.is_none());
+        let (base, section) = example.split_once("# [web_server]").unwrap();
+        let enabled = section
+            .lines()
+            .map(|line| line.strip_prefix("# ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            from_toml(&format!("{base}[web_server]{enabled}"), &[])
+                .unwrap()
+                .web_server
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn web_server_is_opt_in_and_uses_platform_defaults() {
+        assert!(from_toml(BASE, &[]).unwrap().web_server.is_none());
+        let settings = from_toml(
+            &format!("{BASE}[web_server]\nkind = 'apache'\nservice = 'Apache2.4'"),
+            if cfg!(windows) {
+                &[("CERTPULL_WEB_SERVER__BINARY", r"C:\Apache24\bin\httpd.exe")]
+            } else {
+                &[]
+            },
+        )
+        .unwrap()
+        .web_server
+        .unwrap();
+        assert_eq!(settings.kind, ServerKind::Apache);
+        assert_eq!(settings.service, "Apache2.4");
+        #[cfg(unix)]
+        {
+            assert_eq!(settings.action, RestartAction::Reload);
+            assert_eq!(settings.binary, Path::new("apachectl"));
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(settings.action, RestartAction::Restart);
+            assert_eq!(settings.binary, Path::new(r"C:\Apache24\bin\httpd.exe"));
+        }
+    }
+
+    #[test]
+    fn nested_environment_values_override_toml() {
+        #[cfg(windows)]
+        let binary = r"\\server\share\test directory\nginx.EXE";
+        #[cfg(unix)]
+        let binary = "test directory/nginx.exe";
+        let settings = from_toml(
+            &format!("{BASE}[web_server]\nkind = 'apache'\nservice = 'old'\nbinary = 'old.exe'"),
+            &[
+                ("CERTPULL_WEB_SERVER__KIND", "nginx"),
+                ("CERTPULL_WEB_SERVER__SERVICE", " nginx@test.service "),
+                ("CERTPULL_WEB_SERVER__ACTION", "restart"),
+                ("CERTPULL_WEB_SERVER__BINARY", binary),
+            ],
+        )
+        .unwrap()
+        .web_server
+        .unwrap();
+        assert_eq!(settings.kind, ServerKind::Nginx);
+        assert_eq!(settings.service, "nginx@test.service");
+        assert_eq!(settings.action, RestartAction::Restart);
+        assert_eq!(settings.binary, Path::new(binary));
+        let settings = from_toml(
+            BASE,
+            &[
+                ("CERTPULL_WEB_SERVER__KIND", "nginx"),
+                ("CERTPULL_WEB_SERVER__SERVICE", "nginx"),
+                ("CERTPULL_WEB_SERVER__BINARY", binary),
+            ],
+        )
+        .unwrap();
+        assert!(settings.web_server.is_some());
+    }
+
+    #[test]
+    fn rejects_incomplete_or_invalid_web_server_settings() {
+        for (table, field) in [
+            ("service = 'nginx'\nbinary = 'nginx.exe'", "kind"),
+            ("kind = 'nginx'\nbinary = 'nginx.exe'", "service"),
+            (
+                "kind = 'other'\nservice = 'nginx'\nbinary = 'nginx.exe'",
+                "kind",
+            ),
+            (
+                "kind = 'nginx'\nservice = '-nginx'\nbinary = 'nginx.exe'",
+                "service",
+            ),
+            (
+                "kind = 'nginx'\nservice = 'nginx;other'\nbinary = 'nginx.exe'",
+                "service",
+            ),
+            (
+                "kind = 'nginx'\nservice = 'nginx'\naction = 'other'\nbinary = 'nginx.exe'",
+                "action",
+            ),
+        ] {
+            let error = from_toml(&format!("{BASE}[web_server]\n{table}"), &[])
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains(&format!("web_server.{field}")));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_requires_an_absolute_exe_path_and_rejects_reload() {
+        let toml = format!("{BASE}[web_server]\nkind = 'nginx'\nservice = 'nginx'\n");
+        for (extra, field) in [
+            ("", "binary"),
+            (r"binary = 'C:\nginx\nginx.cmd'", "binary"),
+            ("binary = 'nginx.exe'", "binary"),
+            (r"binary = 'bin\nginx.exe'", "binary"),
+            (r"binary = '\nginx.exe'", "binary"),
+            (r"binary = 'C:nginx.exe'", "binary"),
+            ("binary = 'C:/nginx/nginx.exe'\naction = 'reload'", "action"),
+        ] {
+            let error = from_toml(&format!("{toml}{extra}"), &[]).err().unwrap();
+            assert!(error.to_string().contains(&format!("web_server.{field}")));
+        }
     }
 }
