@@ -708,7 +708,6 @@ version = "0.1.0"
 dependencies = [
  "pkcs8",
  "rand",
- "sha2",
  "thiserror",
  "tokio",
  "x509-parser",
