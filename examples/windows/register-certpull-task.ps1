@@ -17,6 +17,12 @@ $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive 
 $settings = New-ScheduledTaskSettingsSet -Disable -MultipleInstances IgnoreNew
 
 if ($PSCmdlet.ShouldProcess($TaskName, "Register disabled scheduled task (RunLevel: $runLevel)")) {
+    $defaultRoot = 'C:\ProgramData\certpull'
+    if ([IO.Path]::GetFullPath($Config) -eq (Join-Path $defaultRoot 'certpull.toml')) {
+        . "$PSScriptRoot/protect-certpull-directory.ps1"
+        Assert-CertpullPath $defaultRoot -Directory
+        Assert-CertpullPath $Config
+    }
     foreach ($path in @($Exe, $Config)) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
             throw "File not found: $path"

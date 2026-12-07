@@ -1,6 +1,6 @@
-use std::error::Error;
+use std::{error::Error, time::Duration};
 
-use aws_config::{BehaviorVersion, ConfigLoader};
+use aws_config::{BehaviorVersion, ConfigLoader, timeout::TimeoutConfig};
 use aws_credential_types::provider::error::CredentialsError;
 use aws_sdk_acm::{
     Client,
@@ -15,13 +15,16 @@ use certpull_core::{
 };
 use tracing::instrument::WithSubscriber;
 
+const ACM_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
+const ACM_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub struct AcmSource {
     client: Client,
     arn: String,
 }
 
 impl AcmSource {
-    /// リージョンだけを指定し、認証情報の解決は AWS SDK に任せる。
+    /// 認証情報の解決は AWS SDK に任せる。
     pub async fn load(region: String, arn: String) -> Self {
         let config = sdk_config_loader(region).load().await;
         Self {
@@ -32,7 +35,14 @@ impl AcmSource {
 }
 
 fn sdk_config_loader(region: String) -> ConfigLoader {
-    aws_config::defaults(BehaviorVersion::latest()).region(Region::new(region))
+    aws_config::defaults(BehaviorVersion::latest())
+        .region(Region::new(region))
+        .timeout_config(
+            TimeoutConfig::builder()
+                .operation_timeout(ACM_OPERATION_TIMEOUT)
+                .operation_attempt_timeout(ACM_ATTEMPT_TIMEOUT)
+                .build(),
+        )
 }
 
 impl CertificateSource for AcmSource {
@@ -104,10 +114,10 @@ impl CertificateSource for AcmSource {
         if !certificate.ends_with('\n') {
             certificate.push('\n');
         }
-        let encrypted = result
-            .private_key
-            .as_deref()
-            .ok_or(ExportError::KeyDecrypt)?;
+        let encrypted = result.private_key.as_deref().ok_or(ExportError::Aws {
+            operation: "ExportCertificate",
+            reason: "応答に秘密鍵がありません",
+        })?;
         let private_key = SecretPem::decrypt(encrypted, passphrase)?;
         Ok(ExportedCertificate {
             certificate,
@@ -152,7 +162,8 @@ fn request_error<E: Error + ProvideErrorMetadata + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
+    use aws_sdk_acm::config::HttpClient;
+    use aws_smithy_http_client::test_util::{NeverClient, ReplayEvent, StaticReplayClient};
     use aws_smithy_types::body::SdkBody;
     use aws_types::os_shim_internal::{Env, Fs};
     use certpull_core::{CertificateStore, ServiceRestarter, run};
@@ -165,7 +176,7 @@ mod tests {
     const ARN: &str =
         "arn:aws:acm:us-east-1:000000000000:certificate/01234567-0123-0123-0123-0123456789ab";
 
-    async fn mock_source(http: StaticReplayClient, authenticated: bool) -> AcmSource {
+    fn mock_config(http: impl HttpClient + 'static, authenticated: bool) -> ConfigLoader {
         let mut env = vec![("AWS_EC2_METADATA_DISABLED", "true")];
         if authenticated {
             env.extend([
@@ -176,16 +187,65 @@ mod tests {
                 ),
             ]);
         }
-        let cfg = sdk_config_loader("us-east-1".into())
+        sdk_config_loader("us-east-1".into())
             .env(Env::from_slice(&env))
             .fs(Fs::from_slice(&[]))
             .http_client(http)
-            .load()
-            .await;
+    }
+
+    async fn mock_source(http: StaticReplayClient, authenticated: bool) -> AcmSource {
+        let cfg = mock_config(http, authenticated).load().await;
         AcmSource {
             client: Client::new(&cfg),
             arn: ARN.into(),
         }
+    }
+
+    #[tokio::test]
+    async fn acm_calls_time_out_when_the_endpoint_never_responds() {
+        let http = NeverClient::new();
+        let config = mock_config(http.clone(), true).load().await;
+        let timeouts = config.timeout_config().unwrap();
+        assert_eq!(timeouts.operation_timeout(), Some(ACM_OPERATION_TIMEOUT));
+        assert_eq!(
+            timeouts.operation_attempt_timeout(),
+            Some(ACM_ATTEMPT_TIMEOUT)
+        );
+
+        let source = AcmSource {
+            client: Client::from_conf(
+                aws_sdk_acm::config::Builder::from(&config)
+                    .timeout_config(
+                        timeouts
+                            .to_builder()
+                            .operation_timeout(Duration::from_millis(100))
+                            .build(),
+                    )
+                    .build(),
+            ),
+            arn: ARN.into(),
+        };
+        let passphrase = Passphrase::generate().unwrap();
+        let (describe, export) = tokio::time::timeout(Duration::from_secs(5), async {
+            (source.describe().await, source.export(&passphrase).await)
+        })
+        .await
+        .expect("ACM operations must finish before the test deadline");
+        assert!(matches!(
+            describe,
+            Err(ExportError::Aws {
+                operation: "DescribeCertificate",
+                reason: "リクエストがタイムアウトしました"
+            })
+        ));
+        assert!(matches!(
+            export,
+            Err(ExportError::Aws {
+                operation: "ExportCertificate",
+                reason: "リクエストがタイムアウトしました"
+            })
+        ));
+        assert_eq!(http.num_calls(), 2);
     }
 
     #[tokio::test]
@@ -274,6 +334,32 @@ mod tests {
                 .unwrap();
         assert_eq!(label, "PRIVATE KEY");
         assert!(der.as_bytes() == plain);
+    }
+
+    #[tokio::test]
+    async fn export_reports_missing_private_key_as_an_incomplete_response() {
+        let http = StaticReplayClient::new(vec![ReplayEvent::new(
+            http::Request::new(SdkBody::empty()),
+            http::Response::builder()
+                .header("content-type", "application/x-amz-json-1.1")
+                .body(SdkBody::from(
+                    r#"{"Certificate":"leaf","CertificateChain":"chain"}"#,
+                ))
+                .unwrap(),
+        )]);
+        let error = mock_source(http, true)
+            .await
+            .export(&Passphrase::generate().unwrap())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ExportError::Aws {
+                operation: "ExportCertificate",
+                reason: "応答に秘密鍵がありません"
+            }
+        ));
+        assert!(error.to_string().contains("応答に秘密鍵がありません"));
     }
 
     struct Untouched;

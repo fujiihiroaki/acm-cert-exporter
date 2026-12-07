@@ -139,7 +139,11 @@ sudo systemctl daemon-reload
 
 ### Windows: タスク スケジューラ
 
-[`examples/windows/certpull.toml`](examples/windows/certpull.toml) を `C:\ProgramData\certpull\certpull.toml` にコピーし、リージョン、ARN、保存先を環境に合わせて変更します。実行アカウントには保存先への書き込み権限が必要です。`certpull.exe` の既定の配置先は `C:\Program Files\certpull\certpull.exe` です。
+初回配置では、TOML をコピーする**前に**、管理者として開いた PowerShell 7 で `.\examples\windows\initialize-certpull-directory.ps1` を実行します。このスクリプトは `C:\ProgramData\certpull` を継承を切った ACL で作成します。SYSTEM と Administrators のみが書き込め、既定の保存先 `certificates` にもこの ACL が継承されます。
+
+既にフォルダーがある場合、スクリプトは変更せずに停止します。既存の設定や PEM をそのまま信頼せず、管理者が所有者、ACL、リンクの有無、内容を確認してください。信頼できない場合は既存のタスクを無効にし、未確認のフォルダーを再利用せず、保護した新しい場所に信頼できる設定から配置し直してください。
+
+管理者として、保護したフォルダーに [`examples/windows/certpull.toml`](examples/windows/certpull.toml) を `certpull.toml` としてコピーし、リージョン、ARN、保存先を編集します。既定の場所から登録するには、TOML の所有者も SYSTEM または Administrators である必要があります。`Limited` で運用する場合は、管理者が保存先を作成し、専用の実行アカウントだけに保存先への変更権限を追加してください。設定と親フォルダーには変更権限を追加しません。保存先を変更する場合も、信頼できないユーザーが書き込みや差し替えをできない ACL を先に設定してください。`certpull.exe` の既定の配置先は `C:\Program Files\certpull\certpull.exe` です。
 
 [`register-certpull-task.ps1`](examples/windows/register-certpull-task.ps1) は、毎日午前3時（ホストのローカル時刻）に、現在のアカウントで実行するタスクを無効な状態で登録します。既定の実行レベルは `Limited` です。別の場所に配置した場合は、`-Exe` と `-Config` に絶対パスを指定します。以下はリポジトリのルートから実行します。
 

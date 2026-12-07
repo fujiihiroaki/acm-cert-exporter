@@ -648,7 +648,7 @@ fn relative_web_server_binary_is_a_configuration_error() {
 }
 
 #[test]
-fn failed_config_check_keeps_saved_files_and_unchanged_run_ignores_old_marker() {
+fn failed_config_check_keeps_saved_files_and_unchanged_run_does_not_retry() {
     let directory = tempfile::tempdir().unwrap();
     let saved = directory.path().join("certificates");
     let binary = directory.path().join("nonexistent-nginx.exe");
@@ -664,8 +664,6 @@ fn failed_config_check_keeps_saved_files_and_unchanged_run_ignores_old_marker() 
     assert_layout(&saved, false);
     let before = snapshot_saved_files(&saved);
 
-    let marker = saved.join(".certpull-restart-pending");
-    fs::write(&marker, b"old marker").unwrap();
     let (output, passphrase) = run_mock_with(directory.path(), &[Reply::Issued(ORIGINAL)], |cmd| {
         enable_restart(cmd, &binary)
     });
@@ -674,7 +672,7 @@ fn failed_config_check_keeps_saved_files_and_unchanged_run_ignores_old_marker() 
     assert!(log.contains("証明書に変更はありません"));
     assert!(passphrase.is_none());
     assert_saved_files_unchanged(&saved, before);
-    assert_eq!(fs::read(marker).unwrap(), b"old marker");
+    assert_layout(&saved, false);
 }
 
 #[test]
