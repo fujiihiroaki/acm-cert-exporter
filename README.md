@@ -77,7 +77,7 @@ Linux では対象のシステムサービスを `systemctl` で非対話的に�
 
 ## IAM の最小権限
 
-`certpull` が使う IAM ロールに、次の許可ポリシーを設定します。`Resource` のダミー ARN を、`certificate_arn`（環境変数で上書きする場合は `CERTPULL_CERTIFICATE_ARN`）に指定した証明書の ARN に置き換えてください。
+`certpull` が使う専用の IAM ユーザーを作成し、次の許可ポリシーを設定します。`Resource` のダミー ARN を、`certificate_arn`（環境変数で上書きする場合は `CERTPULL_CERTIFICATE_ARN`）に指定した証明書の ARN に置き換えてください。
 
 ```json
 {
@@ -95,7 +95,7 @@ Linux では対象のシステムサービスを `systemctl` で非対話的に�
 }
 ```
 
-`DescribeCertificate` は証明書の状態とシリアル番号の確認に、`ExportCertificate` は初回保存と更新時の取得に使います。どちらも[証明書 ARN で制限できます](https://docs.aws.amazon.com/service-authorization/latest/reference/list_acm.html#list_acm-resource-certificate)。実機では `DescribeCertificate` が対象 ARN で成功し、別の ARN では拒否されることを確認しました。`ExportCertificate` は通常運用に必要な権限で、その実機検証には含めていません。
+`DescribeCertificate` は証明書の状態とシリアル番号の確認に、`ExportCertificate` は初回保存と更新時の取得に使います。どちらも[証明書 ARN で制限できます](https://docs.aws.amazon.com/service-authorization/latest/reference/list_acm.html#list_acm-resource-certificate)。
 
 ## 毎日の実行
 
