@@ -78,6 +78,10 @@ fn invalid_arguments_print_usage_and_exit_nonzero() {
 
 fn command(directory: &Path) -> Command {
     let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/certpull.toml");
+    command_with_config(directory, &example)
+}
+
+fn command_with_config(directory: &Path, config: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_certpull"));
     cmd.current_dir(directory)
         .env_clear()
@@ -96,7 +100,7 @@ fn command(directory: &Path) -> Command {
             "synthetic-credential-for-local-mock-only",
         )
         .arg("--config")
-        .arg(example);
+        .arg(config);
     #[cfg(windows)]
     if let Some(root) = std::env::var_os("SystemRoot") {
         cmd.env("SystemRoot", root);
@@ -121,6 +125,12 @@ fn run_mock_with(
     replies: &[Reply],
     configure: impl FnOnce(&mut Command),
 ) -> (Output, Option<Zeroizing<Vec<u8>>>) {
+    let mut cmd = command(directory);
+    configure(&mut cmd);
+    run_mock_command(cmd, replies)
+}
+
+fn run_mock_command(mut cmd: Command, replies: &[Reply]) -> (Output, Option<Zeroizing<Vec<u8>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -187,10 +197,8 @@ fn run_mock_with(
         }
         exported_passphrase
     });
-    let mut cmd = command(directory);
     cmd.env("AWS_ENDPOINT_URL", &endpoint)
         .env("AWS_ENDPOINT_URL_ACM", &endpoint);
-    configure(&mut cmd);
     let output = cmd.output().unwrap();
     (output, server.join().unwrap())
 }
@@ -250,11 +258,16 @@ fn assert_export(directory: &Path, generation: Generation) {
     assert!(log.contains("証明書一式を保存しました"));
     assert!(output.stdout.is_empty());
     let passphrase = passphrase.unwrap();
-    assert!(!log.contains(std::str::from_utf8(&passphrase).unwrap()));
-    assert!(!log.contains(&STANDARD.encode(&*passphrase)));
-    assert!(!log.contains("PRIVATE KEY"));
+    assert_no_export_secrets(log, &passphrase, generation);
 
     assert_files(&directory.join("certificates"), generation);
+}
+
+fn assert_no_export_secrets(log: &str, passphrase: &[u8], generation: Generation) {
+    assert!(!log.contains(std::str::from_utf8(passphrase).unwrap()));
+    assert!(!log.contains(&STANDARD.encode(passphrase)));
+    assert!(!log.contains("PRIVATE KEY"));
+    assert!(!log.contains(&STANDARD.encode(synthetic_key(generation.key_byte))));
 }
 
 fn assert_files(saved: &Path, generation: Generation) {
@@ -602,6 +615,164 @@ fn missing_configuration_names_fields_before_accessing_acm() {
     let log = std::str::from_utf8(&output.stderr).unwrap();
     assert!(log.contains("region, certificate_arn, output_dir"));
     assert!(!directory.path().join("certificates").exists());
+}
+
+fn write_log_config(path: &Path, settings: &str) {
+    let example = include_str!("../../../examples/certpull.toml");
+    fs::write(path, format!("{example}\n{settings}\n")).unwrap();
+}
+
+#[test]
+fn logging_uses_config_then_environment_then_cli_and_appends_in_the_working_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let config_dir = dir.join("config");
+    fs::create_dir(&config_dir).unwrap();
+    let config = config_dir.join("certpull.toml");
+    write_log_config(&config, "log_file = 'config.log'");
+    let cli_file = dir.join("certpull.log");
+    fs::write(&cli_file, b"previous run\n").unwrap();
+
+    for (env, cli, selected) in [
+        (false, false, "config.log"),
+        (true, false, "environment.log"),
+        (true, true, "certpull.log"),
+        (false, true, "certpull.log"),
+    ] {
+        let mut cmd = command_with_config(dir, &config);
+        if env {
+            cmd.env("CERTPULL_LOG_FILE", "environment.log");
+        }
+        if cli {
+            cmd.args(["--log", "./certpull.log"]);
+        }
+        let (output, _) = run_mock_command(cmd, &[Reply::Pending]);
+        assert!(!output.status.success());
+        assert!(output.stderr.is_empty());
+        assert!(output.stdout.is_empty());
+        let text = fs::read_to_string(dir.join(selected)).unwrap();
+        assert!(text.contains("WARN") && text.contains("証明書は発行済みではありません"));
+        assert!(!config_dir.join(selected).exists());
+    }
+    for (path, count) in [
+        ("config.log", 1),
+        ("environment.log", 1),
+        ("certpull.log", 2),
+    ] {
+        let text = fs::read_to_string(dir.join(path)).unwrap();
+        assert_eq!(
+            text.matches("証明書は発行済みではありません").count(),
+            count
+        );
+    }
+    assert!(fs::read(&cli_file).unwrap().starts_with(b"previous run\n"));
+}
+
+#[test]
+fn logging_to_a_trace_file_does_not_expose_export_secrets() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    write_log_config(&dir.join("certpull.toml"), "log_level = 'trace'");
+    let mut cmd = command_with_config(dir, Path::new("certpull.toml"));
+    cmd.args(["--log", "./certpull.log"]);
+    let (output, passphrase) =
+        run_mock_command(cmd, &[Reply::Issued(ORIGINAL), Reply::Export(ORIGINAL)]);
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    let log = fs::read_to_string(dir.join("certpull.log")).unwrap();
+    assert!(log.contains("証明書一式を保存しました"));
+    assert_no_export_secrets(&log, &passphrase.unwrap(), ORIGINAL);
+    assert_files(&dir.join("certificates"), ORIGINAL);
+}
+
+#[test]
+fn logging_filters_info_but_keeps_errors_and_uses_the_environment_level() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let config = dir.join("certpull.toml");
+    write_log_config(&config, "log_file = './certpull.log'\nlog_level = 'warn'");
+    let log = dir.join("certpull.log");
+    let (output, _) = run_mock_command(
+        command_with_config(dir, &config),
+        &[Reply::Issued(ORIGINAL), Reply::Export(ORIGINAL)],
+    );
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert!(fs::read(&log).unwrap().is_empty());
+
+    let (output, _) = run_mock_command(
+        command_with_config(dir, &config),
+        &[Reply::Issued(RENEWED), Reply::ExportDenied],
+    );
+    assert!(!output.status.success());
+    assert!(output.stderr.is_empty());
+    let contents = fs::read_to_string(&log).unwrap();
+    assert!(contents.contains("ERROR") && contents.contains("AWS リクエストに失敗しました"));
+
+    let mut cmd = command_with_config(dir, &config);
+    cmd.env("CERTPULL_LOG_LEVEL", "INFO");
+    let (output, _) = run_mock_command(cmd, &[Reply::Issued(ORIGINAL)]);
+    assert!(output.status.success());
+    assert!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("証明書に変更はありません")
+    );
+}
+
+#[test]
+fn logging_startup_failures_use_stderr_and_do_not_contact_acm() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let valid = dir.join("valid.toml");
+    let invalid = dir.join("invalid.toml");
+    let empty = dir.join("empty.toml");
+    write_log_config(&valid, "");
+    write_log_config(&invalid, "log_level = 'off'");
+    fs::write(&empty, "").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    for (config, args, expected) in [
+        (
+            &valid,
+            &["--log", "missing/run.log"][..],
+            "ログファイルを開けませんでした",
+        ),
+        (
+            &valid,
+            &["--log", "."][..],
+            "ログファイルを開けませんでした",
+        ),
+        (
+            &empty,
+            &["--log", "ignored.log"][..],
+            "region, certificate_arn, output_dir",
+        ),
+        (&invalid, &["--log", "ignored.log"][..], "log_level"),
+        (&valid, &["--log"][..], "使い方: certpull --config"),
+    ] {
+        let output = command_with_config(dir, config)
+            .env("AWS_ENDPOINT_URL", &endpoint)
+            .env("AWS_ENDPOINT_URL_ACM", &endpoint)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = std::str::from_utf8(&output.stderr).unwrap();
+        assert!(
+            stderr.contains("ERROR") && stderr.contains(expected),
+            "{stderr}"
+        );
+        if args.get(1) == Some(&"missing/run.log") {
+            assert!(stderr.contains("missing/run.log") && stderr.contains("os error"));
+        }
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    }
+    for path in ["missing", "ignored.log", "certificates"] {
+        assert!(!dir.join(path).exists());
+    }
 }
 
 fn enable_restart(cmd: &mut Command, binary: &Path) {

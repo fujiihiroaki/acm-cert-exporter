@@ -9,45 +9,104 @@ use certpull::{acm::AcmSource, store::FileStore};
 use certpull_core::{ExportError, Outcome, run};
 use restart::Restarter;
 
-const USAGE: &str = "使い方: certpull --config <TOMLファイル>";
+const USAGE: &str = "使い方: certpull --config <TOMLファイル> [--log <ログファイル>]";
+
+#[derive(Debug, PartialEq, Eq)]
+struct Args {
+    config: PathBuf,
+    log: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Help,
+    Run(Args),
+}
 
 fn main() -> ExitCode {
-    if tracing::subscriber::set_global_default(logging::subscriber(std::io::stderr)).is_err() {
-        eprintln!("ログを初期化できませんでした");
-        return ExitCode::FAILURE;
+    let args = match parse_args(std::env::args_os().skip(1)) {
+        Ok(Command::Help) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Command::Run(args)) => args,
+        Err(error) => return report_startup_failure(&error),
+    };
+    let mut settings = match settings::load(&args.config) {
+        Ok(settings) => settings,
+        Err(error) => return report_startup_failure(&error),
+    };
+    let log = args.log.or_else(|| settings.log_file.take());
+    let writer = match log.as_deref() {
+        Some(path) => logging::open_log_file(path).and_then(logging::LogWriter::start),
+        None => logging::LogWriter::start(std::io::stderr()),
+    };
+    let writer = match writer {
+        Ok(writer) => writer,
+        Err(error) => return report_startup_failure(&error),
+    };
+    let subscriber = logging::subscriber_at_level(settings.log_level, writer.queue());
+    if tracing::subscriber::set_global_default(subscriber).is_err() {
+        let _ = writer.finish();
+        return report_startup_failure(&anyhow!("ログを初期化できませんでした"));
     }
-    match start(std::env::args_os().skip(1)) {
-        Ok(Some(Outcome::Unchanged)) => {
+    let code = match start(settings) {
+        Ok(Outcome::Unchanged) => {
             tracing::info!("証明書に変更はありません");
             ExitCode::SUCCESS
         }
-        Ok(Some(Outcome::Exported)) => {
+        Ok(Outcome::Exported) => {
             tracing::info!("証明書一式を保存しました");
             ExitCode::SUCCESS
         }
-        Ok(None) => ExitCode::SUCCESS,
         Err(error) => report_failure(&error),
+    };
+    if writer.finish().is_err() && log.is_some() {
+        return ExitCode::FAILURE;
     }
+    code
 }
 
-fn start(mut args: impl Iterator<Item = OsString>) -> Result<Option<Outcome>> {
-    match args.next().as_deref().and_then(|arg| arg.to_str()) {
-        Some("--help" | "-h") if args.next().is_none() => {
-            println!("{USAGE}");
-            return Ok(None);
-        }
-        Some("--config") => {}
-        _ => bail!(USAGE),
+fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Command> {
+    let mut next = args.next();
+    if matches!(
+        next.as_deref().and_then(|arg| arg.to_str()),
+        Some("--help" | "-h")
+    ) {
+        return if args.next().is_none() {
+            Ok(Command::Help)
+        } else {
+            Err(anyhow!(USAGE))
+        };
     }
-    let path = args
-        .next()
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow!(USAGE))?;
-    if args.next().is_some() {
-        bail!(USAGE);
+    let (mut config, mut log) = (None, None);
+    while let Some(flag) = next {
+        let target = match flag.to_str() {
+            Some("--config") if config.is_none() => &mut config,
+            Some("--log") if log.is_none() => &mut log,
+            _ => bail!(USAGE),
+        };
+        let value = args
+            .next()
+            .filter(|value| {
+                !value.is_empty()
+                    && !matches!(value.to_str(), Some("--config" | "--log" | "--help" | "-h"))
+            })
+            .ok_or_else(|| anyhow!(USAGE))?;
+        *target = Some(PathBuf::from(value));
+        next = args.next();
     }
-    // 同期の設定ファイル読み込みを、ランタイムの起動前に済ませる。
-    let settings = settings::load(&path)?;
+    let config = config.ok_or_else(|| anyhow!(USAGE))?;
+    Ok(Command::Run(Args { config, log }))
+}
+
+fn report_startup_failure(error: &anyhow::Error) -> ExitCode {
+    tracing::subscriber::with_default(logging::subscriber(std::io::stderr), || {
+        report_failure(error)
+    })
+}
+
+fn start(settings: settings::Settings) -> Result<Outcome> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -64,7 +123,7 @@ fn start(mut args: impl Iterator<Item = OsString>) -> Result<Option<Outcome>> {
         // SCM がまだ応答していなくても、期限を過ぎて CLI を待たせない。
         runtime.shutdown_background();
     }
-    Ok(Some(outcome?))
+    Ok(outcome?)
 }
 
 async fn execute(settings: settings::Settings) -> Result<Outcome, ExportError> {
@@ -95,6 +154,61 @@ mod tests {
     use std::sync::Mutex;
     use tracing::instrument::WithSubscriber;
     use tracing::level_filters::LevelFilter;
+
+    #[test]
+    fn parses_config_and_log_in_either_order() {
+        let expected = Command::Run(Args {
+            config: PathBuf::from("config path.toml"),
+            log: Some(PathBuf::from("log path.txt")),
+        });
+        for flags in [
+            ["--config", "config path.toml", "--log", "log path.txt"],
+            ["--log", "log path.txt", "--config", "config path.toml"],
+        ] {
+            assert_eq!(
+                parse_args(flags.into_iter().map(OsString::from)).unwrap(),
+                expected
+            );
+        }
+        for flag in ["--help", "-h"] {
+            assert_eq!(
+                parse_args([OsString::from(flag)].into_iter()).unwrap(),
+                Command::Help
+            );
+        }
+        assert_eq!(
+            parse_args(["--config", "--site.toml"].into_iter().map(OsString::from)).unwrap(),
+            Command::Run(Args {
+                config: PathBuf::from("--site.toml"),
+                log: None,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_missing_values_and_unexpected_arguments() {
+        for flags in [
+            &["--log", "out.log"][..],
+            &["--config", "config.toml", "--log"],
+            &["--log", "--config", "config.toml"],
+            &["--config", "--log", "out.log"],
+            &["--config", "config.toml", "--log", ""],
+            &["--config", "config.toml", "--config", "other.toml"],
+            &[
+                "--config",
+                "config.toml",
+                "--log",
+                "out.log",
+                "--log",
+                "other.log",
+            ],
+            &["--config", "config.toml", "--unknown"],
+            &["--help", "--log", "out.log"],
+        ] {
+            let error = parse_args(flags.iter().copied().map(OsString::from)).unwrap_err();
+            assert_eq!(error.to_string(), USAGE, "{flags:?}");
+        }
+    }
 
     #[test]
     fn captures_safe_diagnostics_at_every_log_level() {

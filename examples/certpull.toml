@@ -6,6 +6,11 @@ output_dir = "./certificates"
 # 例は Web サーバーが LocalSystem で動く場合。実際の実行アカウントに置き換えてください。
 # server_account = 'NT AUTHORITY\SYSTEM'
 
+# 任意のログ設定。省略時は標準エラー出力へ INFO 以上を出力します。
+# 親ディレクトリは事前に用意してください。
+# log_file = "/var/log/certpull/run.log"
+# log_level = "info"
+
 # Linux で保存後のサービス操作を有効にする例。Windows は windows/certpull.toml を参照してください。
 # 実際のサービス名と、必要なら設定検証用の実行ファイルを指定してください。
 # [web_server]

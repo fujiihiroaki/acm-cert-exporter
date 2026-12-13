@@ -6,6 +6,11 @@ output_dir = 'C:\ProgramData\certpull\certificates'
 # 以下は LocalSystem の例です。実際の実行アカウントに置き換えてください。
 # server_account = 'NT AUTHORITY\SYSTEM'
 
+# 任意のログ設定。省略時は標準エラー出力へ INFO 以上を出力します。
+# 親ディレクトリは事前に用意してください。
+# log_file = 'C:\ProgramData\certpull\logs\run.log'
+# log_level = "info"
+
 # 保存後のサービス操作を有効にする例。サービス名と実行ファイルのパスを確認してください。
 # [web_server]
 # kind = "apache"

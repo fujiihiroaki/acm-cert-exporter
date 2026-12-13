@@ -2,14 +2,17 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
 use certpull_core::RestartAction;
-use config::{Config, Environment, File, FileFormat};
+use config::{Config, ConfigError, Environment, File, FileFormat};
 use serde::Deserialize;
+use tracing::level_filters::LevelFilter;
 
 pub(crate) struct Settings {
     pub(crate) region: String,
     pub(crate) certificate_arn: String,
     pub(crate) output_dir: PathBuf,
     pub(crate) web_server: Option<WebServerSettings>,
+    pub(crate) log_file: Option<PathBuf>,
+    pub(crate) log_level: LevelFilter,
     #[cfg(windows)]
     pub(crate) server_account: Option<String>,
 }
@@ -20,6 +23,8 @@ struct RawSettings {
     certificate_arn: Option<String>,
     output_dir: Option<String>,
     web_server: Option<RawWebServer>,
+    log_file: Option<String>,
+    log_level: Option<String>,
     #[cfg(windows)]
     server_account: Option<String>,
 }
@@ -51,6 +56,25 @@ fn trimmed(value: &Option<String>) -> Option<&str> {
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
+}
+
+const LOG_LEVEL_ERROR: &str =
+    "log_level には error, warn, info, debug, trace のいずれかを指定してください";
+
+fn log_level(value: Option<&str>) -> Result<LevelFilter> {
+    let Some(value) = value else {
+        return Ok(LevelFilter::INFO);
+    };
+    [
+        ("error", LevelFilter::ERROR),
+        ("warn", LevelFilter::WARN),
+        ("info", LevelFilter::INFO),
+        ("debug", LevelFilter::DEBUG),
+        ("trace", LevelFilter::TRACE),
+    ]
+    .into_iter()
+    .find_map(|(name, level)| value.trim().eq_ignore_ascii_case(name).then_some(level))
+    .ok_or_else(|| anyhow!(LOG_LEVEL_ERROR))
 }
 
 impl RawWebServer {
@@ -149,7 +173,14 @@ fn load_with_environment(path: &Path, env: Environment) -> Result<Settings> {
             anyhow!("設定ファイルを読み込めません。ファイルのパスと TOML の構文を確認してください")
         })?
         .try_deserialize()
-        .map_err(|_| anyhow!("設定項目には文字列を指定してください"))?;
+        .map_err(|error| match error {
+            ConfigError::Type { key, .. } | ConfigError::At { key, .. }
+                if key.as_deref() == Some("log_level") =>
+            {
+                anyhow!(LOG_LEVEL_ERROR)
+            }
+            _ => anyhow!("設定項目には文字列を指定してください"),
+        })?;
     match (
         trimmed(&raw.region),
         trimmed(&raw.certificate_arn),
@@ -160,6 +191,8 @@ fn load_with_environment(path: &Path, env: Environment) -> Result<Settings> {
             certificate_arn: certificate_arn.into(),
             output_dir: PathBuf::from(output_dir),
             web_server: raw.web_server.map(RawWebServer::validate).transpose()?,
+            log_file: trimmed(&raw.log_file).map(PathBuf::from),
+            log_level: log_level(raw.log_level.as_deref())?,
             #[cfg(windows)]
             server_account: trimmed(&raw.server_account).map(str::to_owned),
         }),
@@ -249,13 +282,82 @@ mod tests {
     const BASE: &str = "region = 'test-region'\ncertificate_arn = 'test-arn'\noutput_dir = 'out'\n";
 
     #[test]
+    fn loads_log_settings_and_applies_environment_overrides() {
+        let default = from_toml(BASE, &[]).unwrap();
+        assert!(default.log_file.is_none());
+        assert_eq!(default.log_level, LevelFilter::INFO);
+
+        let toml = format!("{BASE}log_file = ' logs/run.log '\nlog_level = ' warn '\n");
+        let settings = from_toml(&toml, &[]).unwrap();
+        assert_eq!(
+            settings.log_file.as_deref(),
+            Some(Path::new("logs/run.log"))
+        );
+        assert_eq!(settings.log_level, LevelFilter::WARN);
+
+        let settings = from_toml(
+            &toml,
+            &[
+                ("CERTPULL_LOG_FILE", "env.log"),
+                ("CERTPULL_LOG_LEVEL", "DEBUG"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(settings.log_file.as_deref(), Some(Path::new("env.log")));
+        assert_eq!(settings.log_level, LevelFilter::DEBUG);
+        let blank = from_toml(&format!("{BASE}log_file = '  '"), &[]).unwrap();
+        assert!(blank.log_file.is_none());
+    }
+
+    #[test]
+    fn validates_log_levels_without_echoing_invalid_values() {
+        for (value, expected) in [
+            ("'Error'", LevelFilter::ERROR),
+            ("'WARN'", LevelFilter::WARN),
+            ("'info'", LevelFilter::INFO),
+            ("' Debug '", LevelFilter::DEBUG),
+            ("'Trace'", LevelFilter::TRACE),
+        ] {
+            assert_eq!(
+                from_toml(&format!("{BASE}log_level = {value}"), &[])
+                    .unwrap()
+                    .log_level,
+                expected
+            );
+        }
+        for invalid in [
+            "''",
+            "'  '",
+            "'off'",
+            "'2'",
+            "2",
+            "[]",
+            "'synthetic-invalid'",
+        ] {
+            let error = from_toml(&format!("{BASE}log_level = {invalid}"), &[])
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), LOG_LEVEL_ERROR, "{invalid}");
+        }
+    }
+
+    #[test]
     fn shipped_examples_load_with_the_optional_section_disabled_or_enabled() {
         #[cfg(unix)]
         let example = include_str!("../../../examples/certpull.toml");
         #[cfg(windows)]
         let example = include_str!("../../../examples/windows/certpull.toml");
 
-        assert!(from_toml(example, &[]).unwrap().web_server.is_none());
+        let settings = from_toml(example, &[]).unwrap();
+        assert!(settings.web_server.is_none());
+        assert!(settings.log_file.is_none());
+        assert_eq!(settings.log_level, LevelFilter::INFO);
+        let with_log = example
+            .replace("# log_file =", "log_file =")
+            .replace("# log_level =", "log_level =");
+        let settings = from_toml(&with_log, &[]).unwrap();
+        assert!(settings.log_file.unwrap().is_absolute());
+        assert_eq!(settings.log_level, LevelFilter::INFO);
         let (base, section) = example.split_once("# [web_server]").unwrap();
         let enabled = section
             .lines()
