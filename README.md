@@ -121,6 +121,77 @@ Linux では対象のシステムサービスを `systemctl` で非対話的に�
 
 `DescribeCertificate` は証明書の状態とシリアル番号の確認に、`ExportCertificate` は初回保存と更新時の取得に使います。どちらも[証明書 ARN で制限できます](https://docs.aws.amazon.com/service-authorization/latest/reference/list_acm.html#list_acm-resource-certificate)。
 
+### オンプレミスでの AWS 認証情報
+
+`certpull` は AWS SDK の標準認証チェーンを使います。認証情報を TOML やコマンドライン引数に書かず、`certpull` を実行する OS アカウントから AWS CLI の認証情報を利用できるようにします。認証情報を設定したり確認したりする際は、秘密アクセスキーやセッショントークンを画面共有、ログ、シェル履歴に残さないでください。
+
+無人運用では、組織で利用可能なら IAM Roles Anywhere などの自動更新できる一時認証情報を優先してください。IAM Identity Center のプロファイルは `aws sso login` が必要で、ログインセッションには期限があります。長期アクセスキーを使う必要がある場合は、専用の IAM 主体に前述の対象証明書 ARN だけのポリシーを付け、他用途と共有せず定期的にローテーションしてください。
+
+#### Linux
+
+AWS CLI v2 をインストールし、`certpull` の実行アカウントでプロファイルを作成します。IAM Identity Center を使う場合は次を実行し、組織から提供された SSO URL、SSO リージョン、アカウント、ロールを入力します。
+
+```sh
+aws configure sso --profile certpull
+aws sso login --profile certpull
+```
+
+長期 IAM ユーザーのキーを使う場合は、同じ実行アカウントで次を実行します。プロンプトにキーを入力し、認証情報をコマンドの引数として渡さないでください。
+
+```sh
+aws configure --profile certpull
+```
+
+CLI の既定の保存先は `$HOME/.aws/config` と `$HOME/.aws/credentials` です。`config` にはリージョンなどが、`credentials` には長期キーまたは一時キーが保存されます。後者が存在する場合は特に、実行アカウントだけが読めるようにします。
+
+```sh
+install -d -m 0700 "$HOME/.aws"
+chmod 0600 "$HOME/.aws/config"
+if [ -e "$HOME/.aws/credentials" ]; then
+    chmod 0600 "$HOME/.aws/credentials"
+fi
+```
+
+IAM Identity Center を使う場合は SSO キャッシュも同じユーザーのホームディレクトリに保存されます。ホームディレクトリと `$HOME/.aws` を他のユーザーから保護してください。systemd サービスでは `User=` と `HOME` が対話シェルと異なることがあるため、そのサービス実行アカウントのホームにプロファイルを用意し、ユニットの環境に `AWS_PROFILE=certpull` を設定します。長期キーを root のプロファイルに置く場合も、同様に root のみが読める状態にしてください。
+
+#### Windows
+
+AWS CLI v2 をインストールし、タスクに設定するものと同じ Windows アカウントで PowerShell を起動してプロファイルを作成します。IAM Identity Center の場合:
+
+```powershell
+aws configure sso --profile certpull
+aws sso login --profile certpull
+```
+
+長期 IAM ユーザーのキーを使う場合:
+
+```powershell
+aws configure --profile certpull
+```
+
+CLI の既定の保存先は `$HOME\.aws\config` と `$HOME\.aws\credentials` です。IAM Identity Center のキャッシュもユーザーのプロファイル配下に保存されます。Windows の ACL で `.aws` ディレクトリとその中のファイルを、タスク実行アカウントと管理者だけが読み取れるようにしてください。サービスアカウントや `SYSTEM` でタスクを実行する場合、対話ユーザーのプロファイルは通常使われません。タスク実行アカウントのプロファイルと認証キャッシュを設定し、タスクが使う環境で確認してください。
+
+#### 認証主体と実行確認
+
+タスクまたはサービスの実行アカウントで、実際の定期実行と同じ環境・ホームディレクトリ・プロファイルを使って次を実行します。表示された `Account` と `Arn` が意図した AWS アカウントおよび IAM ユーザー/ロールであることを確認してください。
+
+```sh
+AWS_PROFILE=certpull aws sts get-caller-identity
+AWS_PROFILE=certpull aws configure list --profile certpull
+AWS_PROFILE=certpull certpull --config /etc/certpull/certpull.toml
+```
+
+Windows PowerShell では:
+
+```powershell
+$env:AWS_PROFILE = 'certpull'
+aws sts get-caller-identity
+aws configure list --profile certpull
+certpull --config 'C:\ProgramData\certpull\certpull.toml'
+```
+
+`get-caller-identity` は現在使われる認証主体の確認です。`configure list` は認証情報の取得元も示しますが、キー値は表示しないようマスクされます。環境変数で認証情報が設定されているとプロファイルより優先され、別の主体になることがあります。必要なら `aws configure list` で取得元を確認し、意図しない `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_SESSION_TOKEN` などをタスク環境から取り除いてください。これらの確認は ACM 権限の確認ではないため、最後に同じ実行環境で `certpull` を実行してください。
+
 ## 毎日の実行
 
 スケジューラを実行するアカウントで、AWS SDK の標準認証チェーンが使えるようにしておきます。対話シェルで設定した環境変数が定期実行にも引き継がれるとは限りません。設定ファイルの `output_dir` には絶対パスを指定してください。
