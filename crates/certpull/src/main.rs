@@ -24,17 +24,19 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    // 引数の解析に失敗した場合も、通常のログと同じオフセットを使う。
+    let timer = logging::LogTimer::detect();
     let args = match parse_args(std::env::args_os().skip(1)) {
         Ok(Command::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
         }
         Ok(Command::Run(args)) => args,
-        Err(error) => return report_startup_failure(&error),
+        Err(error) => return report_startup_failure(timer, &error),
     };
     let mut settings = match settings::load(&args.config) {
         Ok(settings) => settings,
-        Err(error) => return report_startup_failure(&error),
+        Err(error) => return report_startup_failure(timer, &error),
     };
     let log = args.log.or_else(|| settings.log_file.take());
     let writer = match log.as_deref() {
@@ -43,12 +45,12 @@ fn main() -> ExitCode {
     };
     let writer = match writer {
         Ok(writer) => writer,
-        Err(error) => return report_startup_failure(&error),
+        Err(error) => return report_startup_failure(timer, &error),
     };
-    let subscriber = logging::subscriber_at_level(settings.log_level, writer.queue());
+    let subscriber = logging::subscriber_at_level(settings.log_level, writer.queue(), timer);
     if tracing::subscriber::set_global_default(subscriber).is_err() {
         let _ = writer.finish();
-        return report_startup_failure(&anyhow!("ログを初期化できませんでした"));
+        return report_startup_failure(timer, &anyhow!("ログを初期化できませんでした"));
     }
     let code = match start(settings) {
         Ok(Outcome::Unchanged) => {
@@ -100,8 +102,8 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Command> {
     Ok(Command::Run(Args { config, log }))
 }
 
-fn report_startup_failure(error: &anyhow::Error) -> ExitCode {
-    tracing::subscriber::with_default(logging::subscriber(std::io::stderr), || {
+fn report_startup_failure(timer: logging::LogTimer, error: &anyhow::Error) -> ExitCode {
+    tracing::subscriber::with_default(logging::subscriber(std::io::stderr, timer), || {
         report_failure(error)
     })
 }
@@ -223,8 +225,11 @@ mod tests {
         ] {
             let buffer = std::sync::Arc::new(Mutex::new(Vec::new()));
             let writer = buffer.clone();
-            let subscriber =
-                logging::subscriber_at_level(level, move || TestWriter(writer.clone()));
+            let subscriber = logging::subscriber_at_level(
+                level,
+                move || TestWriter(writer.clone()),
+                logging::LogTimer::UTC,
+            );
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap();

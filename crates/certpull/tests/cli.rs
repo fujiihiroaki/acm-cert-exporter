@@ -775,6 +775,105 @@ fn logging_startup_failures_use_stderr_and_do_not_contact_acm() {
     }
 }
 
+// 各行が `YYYY-MM-DDTHH:MM:SS.ffffff` と、`Z` または `±HH:MM` の形式の日時で始まること。
+// `expected_suffix` を渡すと、末尾がそれと一致することも確認する。
+fn assert_log_timestamps(text: &str, expected_suffix: Option<&str>) {
+    const BODY_LEN: usize = "YYYY-MM-DDTHH:MM:SS.ffffff".len();
+    let mut lines = 0;
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        lines += 1;
+        let timestamp = line.split_ascii_whitespace().next().unwrap();
+        assert!(timestamp.is_ascii() && timestamp.len() > BODY_LEN, "{line}");
+        let (body, tail) = timestamp.split_at(BODY_LEN);
+        for (index, ch) in body.chars().enumerate() {
+            let ok = match index {
+                4 | 7 => ch == '-',
+                10 => ch == 'T',
+                13 | 16 => ch == ':',
+                19 => ch == '.',
+                _ => ch.is_ascii_digit(),
+            };
+            assert!(ok, "{line}");
+        }
+        let bytes = tail.as_bytes();
+        let is_offset = bytes.len() == 6
+            && matches!(bytes[0], b'+' | b'-')
+            && bytes[1..3].iter().all(u8::is_ascii_digit)
+            && bytes[3] == b':'
+            && bytes[4..].iter().all(u8::is_ascii_digit);
+        assert!(tail == "Z" || is_offset, "{line}");
+        if let Some(expected) = expected_suffix {
+            assert_eq!(tail, expected, "{line}");
+        }
+    }
+    assert!(lines > 0, "no log lines");
+}
+
+fn missing_configuration_stderr(directory: &Path, configure: impl FnOnce(&mut Command)) -> String {
+    let path = directory.join("empty.toml");
+    fs::write(&path, "").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_certpull"));
+    cmd.current_dir(directory).env_clear();
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        cmd.env("SystemRoot", root);
+    }
+    configure(&mut cmd);
+    let output = cmd.arg("--config").arg(path).output().unwrap();
+    assert!(!output.status.success());
+    String::from_utf8(output.stderr).unwrap()
+}
+
+#[test]
+fn log_file_and_startup_failure_timestamps_are_rfc3339_with_six_fraction_digits() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let mut cmd = command(dir);
+    cmd.args(["--log", "./certpull.log"]);
+    let (output, _) = run_mock_command(cmd, &[Reply::Pending]);
+    assert!(!output.status.success());
+    assert!(output.stderr.is_empty());
+    let log = fs::read_to_string(dir.join("certpull.log")).unwrap();
+    assert!(log.contains("WARN"), "{log}");
+    assert_log_timestamps(&log, None);
+
+    let stderr = missing_configuration_stderr(dir, |_| {});
+    assert!(stderr.contains("ERROR"), "{stderr}");
+    assert_log_timestamps(&stderr, None);
+}
+
+// Windows はプロセスの環境変数でタイムゾーンを変えられないため、Unix だけで確認する。
+#[cfg(unix)]
+#[test]
+fn log_timestamps_use_the_local_time_zone_in_the_file_and_on_stderr() {
+    assert_log_timestamps_in_time_zone("JST-9", "+09:00");
+}
+
+#[cfg(unix)]
+#[test]
+fn log_timestamps_fall_back_to_utc_when_the_offset_contains_seconds() {
+    assert_log_timestamps_in_time_zone("XXX-9:00:30", "Z");
+}
+
+#[cfg(unix)]
+fn assert_log_timestamps_in_time_zone(time_zone: &str, suffix: &str) {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let mut cmd = command(dir);
+    cmd.env("TZ", time_zone).args(["--log", "./certpull.log"]);
+    let (output, _) = run_mock_command(cmd, &[Reply::Pending]);
+    assert!(!output.status.success());
+    assert!(output.stderr.is_empty());
+    let log = fs::read_to_string(dir.join("certpull.log")).unwrap();
+    assert_log_timestamps(&log, Some(suffix));
+
+    let stderr = missing_configuration_stderr(dir, |cmd| {
+        cmd.env("TZ", time_zone);
+    });
+    assert!(stderr.contains("ERROR"), "{stderr}");
+    assert_log_timestamps(&stderr, Some(suffix));
+}
+
 fn enable_restart(cmd: &mut Command, binary: &Path) {
     cmd.env("CERTPULL_WEB_SERVER__KIND", "nginx")
         .env("CERTPULL_WEB_SERVER__SERVICE", "test-nginx")

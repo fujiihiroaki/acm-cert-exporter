@@ -12,9 +12,10 @@ certpull-core = { path = "../certpull-core" }
 config = { version = "0.15", default-features = false, features = ["toml"] }
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
+time = { version = "0.3", default-features = false, features = ["formatting", "local-offset"] }
 tokio = { workspace = true, features = ["rt", "process", "time"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "time"] }
 zeroize.workspace = true
 
 [dev-dependencies]
