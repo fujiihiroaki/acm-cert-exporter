@@ -867,6 +867,14 @@ fn assert_log_timestamps_in_time_zone(time_zone: &str, suffix: &str) {
     let log = fs::read_to_string(dir.join("certpull.log")).unwrap();
     assert_log_timestamps(&log, Some(suffix));
 
+    let (output, _) = run_mock_with(dir, &[Reply::Pending], |cmd| {
+        cmd.env("TZ", time_zone);
+    });
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("WARN"), "{stderr}");
+    assert_log_timestamps(&stderr, Some(suffix));
+
     let stderr = missing_configuration_stderr(dir, |cmd| {
         cmd.env("TZ", time_zone);
     });
