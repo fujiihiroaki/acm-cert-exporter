@@ -416,7 +416,8 @@ fn failed_replacement_is_retried_on_the_next_run() {
         fs::read(saved.join("cert.pem")).unwrap(),
         ORIGINAL.leaf.as_bytes()
     );
-    assert_layout(&saved, true);
+    assert!(saved.join(".certpull-save-in-progress").is_file());
+    assert_eq!(saved.read_dir().unwrap().count(), PEM_FILES.len() + 2);
     assert_files(&backup, ORIGINAL);
     let before = snapshot_saved_files(&backup);
 
@@ -566,8 +567,7 @@ fn denied_export_logs_error_and_leaves_existing_files_unchanged() {
 fn unchanged_certificate_with_a_padded_acm_serial_exits_zero_without_writing() {
     let directory = tempfile::tempdir().unwrap();
     let saved = directory.path().join("certificates");
-    fs::create_dir(&saved).unwrap();
-    fs::write(saved.join("cert.pem"), ORIGINAL.leaf).unwrap();
+    assert_export(directory.path(), ORIGINAL);
     let (output, _) = run_mock(
         directory.path(),
         &[Reply::Issued(Generation {
@@ -585,7 +585,101 @@ fn unchanged_certificate_with_a_padded_acm_serial_exits_zero_without_writing() {
         fs::read_to_string(saved.join("cert.pem")).unwrap(),
         ORIGINAL.leaf
     );
-    assert_eq!(saved.read_dir().unwrap().count(), 1);
+    assert_layout(&saved, false);
+}
+
+fn config_with_names(directory: &Path, names: &str) -> PathBuf {
+    let path = directory.join("custom.toml");
+    fs::write(&path, format!(
+        "region = 'ap-northeast-1'\ncertificate_arn = 'arn:aws:acm:ap-northeast-1:000000000000:certificate/01234567-0123-0123-0123-0123456789ab'\noutput_dir = './certificates'\n[file_names]\n{names}"
+    )).unwrap();
+    path
+}
+
+#[test]
+fn invalid_file_names_fail_before_acm_and_output_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_with_names(dir.path(), "privkey = '../outside.key'");
+    let (output, _) = run_mock_command(command_with_config(dir.path(), &config), &[]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("file_names.privkey"));
+    assert!(!dir.path().join("certificates").exists());
+    assert!(!dir.path().join("outside.key").exists());
+}
+
+#[test]
+fn custom_names_survive_renewal_and_old_backup_recovery_after_a_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let saved = root.join("certificates");
+    assert_export(root, ORIGINAL);
+    let names = "cert = 'server.crt'\nchain = 'ca.crt'\nfullchain = 'bundle.crt'\n";
+    let mut config = config_with_names(root, &format!("{names}privkey = 'server.key'"));
+    let renew = |config: &Path, generation| {
+        let (output, _) = run_mock_command(
+            command_with_config(root, config),
+            &[Reply::Issued(generation), Reply::Export(generation)],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    renew(&config, ORIGINAL);
+    assert_files(&saved, ORIGINAL);
+    assert!(!saved.join("backup").exists());
+    let custom = ["server.crt", "ca.crt", "bundle.crt", "server.key"];
+    let original = custom.map(|name| Zeroizing::new(fs::read(saved.join(name)).unwrap()));
+    assert_eq!(&*original[0], ORIGINAL.leaf.as_bytes());
+    assert_eq!(&*original[1], ORIGINAL.chain.as_bytes());
+    assert_eq!(
+        &*original[2],
+        [ORIGINAL.leaf.as_bytes(), ORIGINAL.chain.as_bytes()]
+            .concat()
+            .as_slice()
+    );
+    assert!(*original[3] == fs::read(saved.join("privkey.pem")).unwrap());
+    renew(&config, RENEWED);
+    let backup = saved.join("backup");
+    assert_eq!(
+        fs::read_to_string(backup.join(".certpull-backup-layout")).unwrap(),
+        "ca.crt\nbundle.crt\nserver.key\nserver.crt\n"
+    );
+    for (name, contents) in custom.into_iter().zip(&original) {
+        assert!(fs::read(backup.join(name)).unwrap() == **contents);
+    }
+
+    let previous = saved.join(".certpull-backup-previous");
+    fs::rename(&backup, &previous).unwrap();
+    config = config_with_names(root, &format!("{names}privkey = 'renamed.key'"));
+    renew(&config, RENEWED);
+    assert!(!previous.exists());
+    assert!(
+        fs::read(saved.join("renamed.key")).unwrap() == fs::read(saved.join("server.key")).unwrap()
+    );
+    for (name, contents) in custom.into_iter().zip(&original) {
+        assert!(fs::read(backup.join(name)).unwrap() == **contents);
+    }
+    let (output, _) = run_mock_command(
+        command_with_config(root, &config),
+        &[Reply::Issued(RENEWED)],
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("証明書に変更はありません"));
+}
+
+#[test]
+fn interruption_marker_retries_even_when_the_configured_files_and_serial_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert_export(root, ORIGINAL);
+    let saved = root.join("certificates");
+    let marker = saved.join(".certpull-save-in-progress");
+    fs::write(&marker, []).unwrap();
+    fs::write(saved.join("chain.pem"), b"incomplete").unwrap();
+    assert_export(root, ORIGINAL);
+    assert!(!marker.exists());
+    assert!(!saved.join("backup").exists());
 }
 
 #[test]

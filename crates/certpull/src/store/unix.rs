@@ -70,8 +70,15 @@ mod tests {
 
     #[tokio::test]
     async fn backup_directory_and_key_have_owner_only_permissions() {
+        check_key_permissions("privkey.pem", certpull_core::FileNames::default()).await;
+        let names =
+            certpull_core::FileNames::new(None, None, None, Some("server.key".into())).unwrap();
+        check_key_permissions("server.key", names).await;
+    }
+
+    async fn check_key_permissions(key_name: &str, names: certpull_core::FileNames) {
         let directory = tempfile::tempdir().unwrap();
-        let store = super::super::FileStore::new(directory.path().into());
+        let store = super::super::FileStore::new(directory.path().into()).with_file_names(names);
         store
             .write_all(super::super::tests::sample())
             .await
@@ -82,7 +89,11 @@ mod tests {
             .unwrap();
 
         let backup = directory.path().join("backup");
-        for (path, mode) in [(backup.join("privkey.pem"), 0o600), (backup, 0o700)] {
+        for (path, mode) in [
+            (directory.path().join(key_name), 0o600),
+            (backup.join(key_name), 0o600),
+            (backup, 0o700),
+        ] {
             assert_eq!(
                 std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
                 mode
