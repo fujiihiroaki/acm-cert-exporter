@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
-use certpull_core::RestartAction;
-use config::{Config, ConfigError, Environment, File, FileFormat};
+use certpull_core::{FileKind, FileNames, RestartAction};
+use config::{Config, ConfigError, Environment, File, FileFormat, ValueKind};
 use serde::Deserialize;
 use tracing::level_filters::LevelFilter;
 
@@ -10,6 +10,7 @@ pub(crate) struct Settings {
     pub(crate) region: String,
     pub(crate) certificate_arn: String,
     pub(crate) output_dir: PathBuf,
+    pub(crate) file_names: FileNames,
     pub(crate) web_server: Option<WebServerSettings>,
     pub(crate) log_file: Option<PathBuf>,
     pub(crate) log_level: LevelFilter,
@@ -164,14 +165,19 @@ pub(crate) fn load(path: &Path) -> Result<Settings> {
 }
 
 fn load_with_environment(path: &Path, env: Environment) -> Result<Settings> {
-    let raw: RawSettings = Config::builder()
+    let file = Config::builder()
         .add_source(File::from(path).format(FileFormat::Toml))
-        .add_source(env)
         .build()
         // TOML のパーサーは設定値を含むソース行をエラーに保持することがある。
         .map_err(|_| {
             anyhow!("設定ファイルを読み込めません。ファイルのパスと TOML の構文を確認してください")
-        })?
+        })?;
+    let file_names = load_file_names(&file)?;
+    let raw: RawSettings = Config::builder()
+        .add_source(file)
+        .add_source(env)
+        .build()
+        .map_err(|_| anyhow!("設定を読み込めません"))?
         .try_deserialize()
         .map_err(|error| match error {
             ConfigError::Type { key, .. } | ConfigError::At { key, .. }
@@ -190,6 +196,7 @@ fn load_with_environment(path: &Path, env: Environment) -> Result<Settings> {
             region: region.into(),
             certificate_arn: certificate_arn.into(),
             output_dir: PathBuf::from(output_dir),
+            file_names,
             web_server: raw.web_server.map(RawWebServer::validate).transpose()?,
             log_file: trimmed(&raw.log_file).map(PathBuf::from),
             log_level: log_level(raw.log_level.as_deref())?,
@@ -210,6 +217,31 @@ fn load_with_environment(path: &Path, env: Environment) -> Result<Settings> {
     }
 }
 
+fn load_file_names(config: &Config) -> Result<FileNames> {
+    let mut table = match config.get_table("file_names") {
+        Ok(table) => table,
+        Err(ConfigError::NotFound(_)) => return Ok(FileNames::default()),
+        Err(_) => bail!("file_names には TOML テーブルを指定してください"),
+    };
+    let mut take = |kind: FileKind| {
+        let setting = kind.setting();
+        let key = setting
+            .strip_prefix("file_names.")
+            .ok_or_else(|| anyhow!("出力ファイル名の設定項目が不正です: {setting}"))?;
+        match table.remove(key).map(|value| value.kind) {
+            Some(ValueKind::String(value)) => Ok(Some(value)),
+            None => Ok(None),
+            _ => Err(anyhow!("{setting} には文字列を指定してください")),
+        }
+    };
+    Ok(FileNames::new(
+        take(FileKind::Certificate)?,
+        take(FileKind::Chain)?,
+        take(FileKind::Fullchain)?,
+        take(FileKind::PrivateKey)?,
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +255,50 @@ mod tests {
             .map(|&(key, val)| (key.into(), val.into()))
             .collect();
         load_with_environment(&path, environment().source(Some(vars)))
+    }
+
+    #[test]
+    fn file_names_use_only_toml_and_keep_omitted_defaults() {
+        let base = "region='test'\ncertificate_arn='test'\noutput_dir='test'";
+        let env = [
+            ("CERTPULL_FILE_NAMES_PRIVKEY", "ignored.key"),
+            ("CERTPULL_FILE_NAMES__CERT", "ignored.crt"),
+        ];
+        let defaults = from_toml(base, &env).unwrap();
+        assert_eq!(defaults.file_names, FileNames::default());
+        let custom = from_toml(&format!("{base}\n[file_names]\ncert='server.crt'"), &env).unwrap();
+        assert_eq!(
+            FileKind::Certificate.file_name(&custom.file_names),
+            "server.crt"
+        );
+        assert_eq!(
+            FileKind::PrivateKey.file_name(&custom.file_names),
+            "privkey.pem"
+        );
+    }
+
+    #[test]
+    fn rejects_non_table_file_names_and_non_string_entries() {
+        for value in ["'not-a-table'", "42", "[]"] {
+            let error = from_toml(&format!("file_names = {value}"), &[])
+                .err()
+                .unwrap();
+            assert_eq!(
+                error.to_string(),
+                "file_names には TOML テーブルを指定してください"
+            );
+        }
+        for key in ["cert", "chain", "fullchain", "privkey"] {
+            for value in ["42", "true", "[]"] {
+                let error = from_toml(&format!("[file_names]\n{key} = {value}"), &[])
+                    .err()
+                    .unwrap();
+                assert_eq!(
+                    error.to_string(),
+                    format!("file_names.{key} には文字列を指定してください")
+                );
+            }
+        }
     }
 
     #[test]
@@ -338,6 +414,34 @@ mod tests {
                 .err()
                 .unwrap();
             assert_eq!(error.to_string(), LOG_LEVEL_ERROR, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn both_examples_load_the_documented_file_names_when_enabled() {
+        for example in [
+            include_str!("../../../examples/certpull.toml"),
+            include_str!("../../../examples/windows/certpull.toml"),
+        ] {
+            assert_eq!(
+                from_toml(example, &[]).unwrap().file_names,
+                FileNames::default()
+            );
+            let mut enabled = example.to_owned();
+            for prefix in [
+                "[file_names]",
+                "cert =",
+                "chain =",
+                "fullchain =",
+                "privkey =",
+            ] {
+                enabled = enabled.replace(&format!("# {prefix}"), prefix);
+            }
+            let settings = from_toml(&enabled, &[]).unwrap();
+            assert_eq!(
+                FileKind::ALL.map(|kind| kind.file_name(&settings.file_names)),
+                ["ca.crt", "bundle.crt", "server.key", "server.crt"]
+            );
         }
     }
 

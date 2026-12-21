@@ -14,10 +14,10 @@ pub trait CertificateSource: Send + Sync {
 
 /// 保存済みの証明書を調べ、更新が必要な場合に証明書一式を保存する。
 pub trait CertificateStore: Send + Sync {
-    /// `cert.pem` が存在しない場合にだけ `None` を返す。
+    /// 一式がそろっていない、または前回の保存が中断した場合は `None` を返す。
     fn current_serial(&self) -> impl Future<Output = Result<Option<String>, ExportError>> + Send;
 
-    /// 秘密鍵の権限を制限して保存し、`cert.pem` を最後に入れ替える。
+    /// 秘密鍵の権限を制限して保存し、証明書ファイルを最後に入れ替える。
     fn write_all(
         &self,
         cert: ExportedCertificate,

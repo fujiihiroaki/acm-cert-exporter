@@ -1,24 +1,33 @@
 use std::{
     fs::{self, Metadata},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::Path,
 };
 
-use certpull_core::{FileKind, certificate_serial};
-use zeroize::Zeroizing;
+use certpull_core::{FileKind, FileNames, certificate_serial};
 
-use super::{FilePlatform, KEY_NAME, LEAF_NAME, platform};
+use super::{FilePlatform, interrupted, platform};
+#[cfg(test)]
+use super::{KEY_NAME, LEAF_NAME};
 
-const BACKUP: &str = "backup";
+const BACKUP: &str = FileNames::BACKUP_DIR;
 const STAGING: &str = ".certpull-backup-staging";
 const PREVIOUS: &str = ".certpull-backup-previous";
+const LAYOUT: &str = ".certpull-backup-layout";
 
-pub(super) fn prepare(directory: &Path) -> io::Result<Option<(String, Option<String>)>> {
-    let leaf = directory.join(LEAF_NAME);
-    if metadata(&leaf)?.is_none() {
-        return Ok(None);
-    }
-    let current_serial = serial(&leaf)?;
+// 既存の構成ファイルを読めるよう、保存順とは独立して行の順序を固定する。
+const LAYOUT_ORDER: [FileKind; 4] = [
+    FileKind::Chain,
+    FileKind::Fullchain,
+    FileKind::PrivateKey,
+    FileKind::Certificate,
+];
+
+pub(super) fn prepare(
+    directory: &Path,
+    names: &FileNames,
+) -> io::Result<Option<(String, Option<String>)>> {
+    let leaf = directory.join(FileKind::Certificate.file_name(names));
     let backup = directory.join(BACKUP);
     let previous = directory.join(PREVIOUS);
     let staging = directory.join(STAGING);
@@ -26,18 +35,27 @@ pub(super) fn prepare(directory: &Path) -> io::Result<Option<(String, Option<Str
     remove_staging(&staging)?;
 
     let backup_serial = if directory_exists(&backup)? {
-        validate_generation(&backup)?;
-        Some(serial(&backup.join(LEAF_NAME))?)
+        let layout = validate_generation(&backup)?;
+        let backed_up = serial(&backup.join(FileKind::Certificate.file_name(&layout)))?;
+        (layout == *names).then_some(backed_up)
     } else {
         None
     };
+    if interrupted(directory)? || metadata(&leaf)?.is_none() {
+        return Ok(None);
+    }
+    let current_serial = serial(&leaf)?;
     Ok(Some((current_serial, backup_serial)))
 }
 
-pub(super) fn create(directory: &Path, platform: &impl FilePlatform) -> io::Result<()> {
+pub(super) fn create(
+    directory: &Path,
+    names: &FileNames,
+    platform: &impl FilePlatform,
+) -> io::Result<()> {
     let mut incomplete = false;
     for kind in FileKind::ALL {
-        if !regular_file_present(&directory.join(kind.name()))? {
+        if !regular_file_present(&directory.join(kind.file_name(names)))? {
             if kind == FileKind::Certificate {
                 return Err(invalid_path());
             }
@@ -55,7 +73,7 @@ pub(super) fn create(directory: &Path, platform: &impl FilePlatform) -> io::Resu
     let had_backup = directory_exists(&backup)?;
     platform::create_backup_dir(&staging)?;
     let result = (|| {
-        copy_generation(directory, &staging, platform)?;
+        copy_generation(directory, &staging, names, platform)?;
         publish(
             &staging,
             &backup,
@@ -72,23 +90,37 @@ pub(super) fn create(directory: &Path, platform: &impl FilePlatform) -> io::Resu
     result
 }
 
-fn copy_generation(source: &Path, staging: &Path, platform: &impl FilePlatform) -> io::Result<()> {
+fn copy_generation(
+    source: &Path,
+    staging: &Path,
+    names: &FileNames,
+    platform: &impl FilePlatform,
+) -> io::Result<()> {
     for kind in FileKind::ALL {
-        let name = kind.name();
+        let name = kind.file_name(names);
         let from = source.join(name);
         let to = staging.join(name);
         require_file(&from)?;
-        if name == KEY_NAME {
-            let mut key = platform.private_file(staging)?;
-            let bytes = Zeroizing::new(fs::read(from)?);
-            key.write_all(&bytes)?;
-            key.as_file().sync_all()?;
-            platform.persist(key.into_temp_path(), &to)?;
-        } else {
-            let mut output = fs::File::create_new(to)?;
-            io::copy(&mut fs::File::open(from)?, &mut output)?;
-            output.sync_all()?;
+        let mut output = platform.private_file(staging)?;
+        // 名前が再利用された場合も、コピー中に旧秘密鍵の権限を緩めない。
+        let mut input = fs::File::open(from)?;
+        let mut bytes = zeroize::Zeroizing::new([0; 8192]);
+        loop {
+            let count = input.read(&mut *bytes)?;
+            if count == 0 {
+                break;
+            }
+            output.write_all(&bytes[..count])?;
         }
+        output.as_file().sync_all()?;
+        platform.persist(output.into_temp_path(), &to)?;
+    }
+    if names != &FileNames::default() {
+        let mut file = fs::File::create_new(staging.join(LAYOUT))?;
+        for kind in LAYOUT_ORDER {
+            writeln!(file, "{}", kind.file_name(names))?;
+        }
+        file.sync_all()?;
     }
     Ok(())
 }
@@ -137,14 +169,36 @@ fn remove_staging(staging: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_generation(path: &Path) -> io::Result<()> {
+fn validate_generation(path: &Path) -> io::Result<FileNames> {
+    let layout = path.join(LAYOUT);
+    let has_layout = regular_file_present(&layout)?;
+    let names = if has_layout {
+        let value = fs::read_to_string(layout)?;
+        let mut lines = value.lines();
+        let (mut cert, mut chain, mut fullchain, mut privkey) = (None, None, None, None);
+        for kind in LAYOUT_ORDER {
+            let name = Some(lines.next().ok_or_else(invalid_path)?.to_owned());
+            match kind {
+                FileKind::Certificate => cert = name,
+                FileKind::Chain => chain = name,
+                FileKind::Fullchain => fullchain = name,
+                FileKind::PrivateKey => privkey = name,
+            }
+        }
+        if lines.next().is_some() {
+            return Err(invalid_path());
+        }
+        FileNames::new(cert, chain, fullchain, privkey).map_err(|_| invalid_path())?
+    } else {
+        FileNames::default()
+    };
     for kind in FileKind::ALL {
-        require_file(&path.join(kind.name()))?;
+        require_file(&path.join(kind.file_name(&names)))?;
     }
-    if fs::read_dir(path)?.count() != FileKind::ALL.len() {
+    if fs::read_dir(path)?.count() != FileKind::ALL.len() + usize::from(has_layout) {
         return Err(invalid_path());
     }
-    Ok(())
+    Ok(names)
 }
 
 fn serial(path: &Path) -> io::Result<String> {

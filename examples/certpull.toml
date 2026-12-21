@@ -11,6 +11,13 @@ output_dir = "./certificates"
 # log_file = "/var/log/certpull/run.log"
 # log_level = "info"
 
+# 任意。省略した項目は従来の名前を使い、使わなくなった旧名のファイルは残します。
+# [file_names]
+# cert = "server.crt"
+# chain = "ca.crt"
+# fullchain = "bundle.crt"
+# privkey = "server.key"
+
 # Linux で保存後のサービス操作を有効にする例。Windows は windows/certpull.toml を参照してください。
 # 実際のサービス名と、必要なら設定検証用の実行ファイルを指定してください。
 # [web_server]

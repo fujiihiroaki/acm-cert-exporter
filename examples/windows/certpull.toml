@@ -11,6 +11,13 @@ output_dir = 'C:\ProgramData\certpull\certificates'
 # log_file = 'C:\ProgramData\certpull\logs\run.log'
 # log_level = "info"
 
+# 任意。省略した項目は従来の名前を使い、使わなくなった旧名のファイルは残します。
+# [file_names]
+# cert = "server.crt"
+# chain = "ca.crt"
+# fullchain = "bundle.crt"
+# privkey = "server.key"
+
 # 保存後のサービス操作を有効にする例。サービス名と実行ファイルのパスを確認してください。
 # [web_server]
 # kind = "apache"

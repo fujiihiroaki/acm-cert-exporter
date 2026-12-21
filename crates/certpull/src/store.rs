@@ -5,7 +5,7 @@ use std::{
 };
 
 use certpull_core::{
-    CertificateStore, ExportError, ExportedCertificate, FileKind, StorageOperations,
+    CertificateStore, ExportError, ExportedCertificate, FileKind, FileNames, StorageOperations,
     certificate_serial, save_certificate,
 };
 use tempfile::{Builder, NamedTempFile, TempPath};
@@ -20,11 +20,15 @@ mod platform;
 #[path = "store/windows.rs"]
 mod platform;
 
+const IN_PROGRESS: &str = ".certpull-save-in-progress";
+#[cfg(test)]
 const LEAF_NAME: &str = FileKind::Certificate.name();
+#[cfg(test)]
 const KEY_NAME: &str = FileKind::PrivateKey.name();
 
 pub struct FileStore {
     directory: PathBuf,
+    names: FileNames,
     #[cfg(windows)]
     server_account: Option<String>,
 }
@@ -32,25 +36,49 @@ pub struct FileStore {
 impl FileStore {
     #[cfg(unix)]
     pub fn new(directory: PathBuf) -> Self {
-        Self { directory }
+        Self {
+            directory,
+            names: FileNames::default(),
+        }
     }
 
     #[cfg(windows)]
     pub fn new(directory: PathBuf, server_account: Option<String>) -> Self {
         Self {
             directory,
+            names: FileNames::default(),
             server_account,
         }
+    }
+
+    pub fn with_file_names(mut self, names: FileNames) -> Self {
+        self.names = names;
+        self
     }
 }
 
 impl CertificateStore for FileStore {
     async fn current_serial(&self) -> Result<Option<String>, ExportError> {
-        let path = self.directory.join(LEAF_NAME);
-        tokio::task::spawn_blocking(move || match fs::read(path) {
-            Ok(pem) => certificate_serial(&pem).map(Some),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(ExportError::ReadCurrent(error)),
+        let directory = self.directory.clone();
+        let names = self.names.clone();
+        tokio::task::spawn_blocking(move || {
+            if interrupted(&directory).map_err(ExportError::ReadCurrent)? {
+                return Ok(None);
+            }
+            let path = directory.join(FileKind::Certificate.file_name(&names));
+            let pem = match fs::read(path) {
+                Ok(pem) => pem,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(ExportError::ReadCurrent(error)),
+            };
+            for kind in [FileKind::Chain, FileKind::Fullchain, FileKind::PrivateKey] {
+                match fs::symlink_metadata(directory.join(kind.file_name(&names))) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(ExportError::ReadCurrent(error)),
+                }
+            }
+            certificate_serial(&pem).map(Some)
         })
         .await
         .map_err(|error| ExportError::ReadCurrent(io::Error::other(error)))?
@@ -58,6 +86,7 @@ impl CertificateStore for FileStore {
 
     async fn write_all(&self, cert: ExportedCertificate) -> Result<(), ExportError> {
         let directory = self.directory.clone();
+        let names = self.names.clone();
         #[cfg(windows)]
         let server_account = self.server_account.clone();
         tokio::task::spawn_blocking(move || {
@@ -65,7 +94,7 @@ impl CertificateStore for FileStore {
             let create_key = |path: &Path| platform::private_file(path, server_account.as_deref());
             #[cfg(unix)]
             let create_key = platform::private_file;
-            save(&directory, cert, create_key)
+            save(&directory, &names, cert, create_key)
         })
         .await
         .map_err(|error| ExportError::Write(io::Error::other(error)))?
@@ -74,18 +103,20 @@ impl CertificateStore for FileStore {
 
 fn staging() -> Builder<'static, 'static> {
     let mut builder = Builder::new();
-    builder.prefix(".certpull-").rand_bytes(16);
+    builder.prefix(FileNames::INTERNAL_PREFIX).rand_bytes(16);
     builder
 }
 
 fn save(
     directory: &Path,
+    names: &FileNames,
     cert: ExportedCertificate,
     create_key: impl Fn(&Path) -> io::Result<NamedTempFile>,
 ) -> Result<(), ExportError> {
     save_certificate(
         &FileOperations {
             directory,
+            names,
             platform: NativePlatform(create_key),
         },
         cert,
@@ -111,6 +142,7 @@ impl<F: Fn(&Path) -> io::Result<NamedTempFile>> FilePlatform for NativePlatform<
 
 struct FileOperations<'a, P> {
     directory: &'a Path,
+    names: &'a FileNames,
     platform: P,
 }
 
@@ -122,11 +154,11 @@ impl<P: FilePlatform> StorageOperations for FileOperations<'_, P> {
     }
 
     fn backup_serials(&self) -> Result<Option<(String, Option<String>)>, ExportError> {
-        backup::prepare(self.directory).map_err(ExportError::Backup)
+        backup::prepare(self.directory, self.names).map_err(ExportError::Backup)
     }
 
     fn backup(&self) -> Result<(), ExportError> {
-        backup::create(self.directory, &self.platform).map_err(ExportError::Backup)
+        backup::create(self.directory, self.names, &self.platform).map_err(ExportError::Backup)
     }
 
     fn stage(&self, kind: FileKind, bytes: &[u8]) -> Result<TempPath, ExportError> {
@@ -146,8 +178,33 @@ impl<P: FilePlatform> StorageOperations for FileOperations<'_, P> {
 
     fn replace(&self, kind: FileKind, temp: TempPath) -> Result<(), ExportError> {
         self.platform
-            .persist(temp, &self.directory.join(kind.name()))
+            .persist(temp, &self.directory.join(kind.file_name(self.names)))
             .map_err(ExportError::Write)
+    }
+
+    fn begin_replace(&self) -> Result<(), ExportError> {
+        if !interrupted(self.directory).map_err(ExportError::Write)? {
+            fs::File::create_new(self.directory.join(IN_PROGRESS))
+                .and_then(|file| file.sync_all())
+                .map_err(ExportError::Write)?;
+        }
+        Ok(())
+    }
+
+    fn finish_replace(&self) -> Result<(), ExportError> {
+        fs::remove_file(self.directory.join(IN_PROGRESS)).map_err(ExportError::Write)
+    }
+}
+
+fn interrupted(directory: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(directory.join(IN_PROGRESS)) {
+        Ok(metadata) if metadata.is_file() && !platform::is_link(&metadata) => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "保存中の印が不正です",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -240,6 +297,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_backup_layout_does_not_replace_existing_files() {
+        for (layout, extra_file) in [
+            ("chain.pem\nfullchain.pem\nprivkey.pem\n", false),
+            (
+                "chain.pem\nfullchain.pem\nprivkey.pem\ncert.pem\nextra\n",
+                false,
+            ),
+            (
+                "../chain.pem\nfullchain.pem\nprivkey.pem\ncert.pem\n",
+                false,
+            ),
+            ("chain.pem\nchain.pem\nprivkey.pem\ncert.pem\n", false),
+            ("chain.pem\nfullchain.pem\nprivkey.pem\ncert.pem\n", true),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path();
+            existing_generation(path);
+            let backup = path.join("backup");
+            fs::create_dir(&backup).unwrap();
+            existing_generation(&backup);
+            let layout_path = backup.join(".certpull-backup-layout");
+            fs::write(&layout_path, layout).unwrap();
+            if extra_file {
+                fs::write(backup.join("extra"), b"extra").unwrap();
+            }
+
+            assert!(matches!(
+                store(path).write_all(sample()).await,
+                Err(ExportError::Backup(error)) if error.kind() == io::ErrorKind::InvalidData
+            ));
+            for (name, bytes) in [
+                (LEAF_NAME, OLD_LEAF),
+                (CHAIN_NAME, "old chain\n"),
+                (FULLCHAIN_NAME, "old fullchain\n"),
+                (KEY_NAME, "synthetic old key\n"),
+            ] {
+                assert_eq!(fs::read(path.join(name)).unwrap(), bytes.as_bytes());
+                assert_eq!(fs::read(backup.join(name)).unwrap(), bytes.as_bytes());
+            }
+            assert_eq!(fs::read_to_string(layout_path).unwrap(), layout);
+            assert_eq!(path.read_dir().unwrap().count(), 5);
+            assert_eq!(
+                backup.read_dir().unwrap().count(),
+                5 + usize::from(extra_file)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn directory_as_save_marker_rejects_reads_and_writes_without_replacing_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        existing_generation(path);
+        fs::create_dir(path.join(IN_PROGRESS)).unwrap();
+        let store = store(path);
+        assert!(matches!(
+            store.current_serial().await,
+            Err(ExportError::ReadCurrent(error)) if error.kind() == io::ErrorKind::InvalidData
+        ));
+        assert!(matches!(
+            store.write_all(sample()).await,
+            Err(ExportError::Backup(error)) if error.kind() == io::ErrorKind::InvalidData
+        ));
+        let names = FileNames::default();
+        let ops = FileOperations {
+            directory: path,
+            names: &names,
+            platform: NativePlatform(|_: &Path| -> io::Result<NamedTempFile> { unreachable!() }),
+        };
+        assert!(matches!(
+            ops.begin_replace(),
+            Err(ExportError::Write(error)) if error.kind() == io::ErrorKind::InvalidData
+        ));
+        for (name, bytes) in [
+            (LEAF_NAME, OLD_LEAF),
+            (CHAIN_NAME, "old chain\n"),
+            (FULLCHAIN_NAME, "old fullchain\n"),
+            (KEY_NAME, "synthetic old key\n"),
+        ] {
+            assert_eq!(fs::read(path.join(name)).unwrap(), bytes.as_bytes());
+        }
+        assert!(path.join(IN_PROGRESS).is_dir());
+        assert_eq!(path.read_dir().unwrap().count(), 5);
+    }
+
+    #[tokio::test]
     async fn failed_replacement_keeps_old_leaf_and_removes_staging_paths() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
@@ -257,6 +400,7 @@ mod tests {
         assert_eq!(fs::read(path.join("chain.pem")).unwrap(), b"new chain\n");
         assert_eq!(fs::read(path.join(LEAF_NAME)).unwrap(), OLD_LEAF.as_bytes());
         assert!(fs::read(path.join(KEY_NAME)).unwrap() == b"synthetic old key\n");
-        assert_eq!(path.read_dir().unwrap().count(), 5);
+        assert!(path.join(IN_PROGRESS).is_file());
+        assert_eq!(path.read_dir().unwrap().count(), 6);
     }
 }

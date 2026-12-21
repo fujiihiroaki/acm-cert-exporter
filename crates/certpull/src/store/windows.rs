@@ -486,11 +486,19 @@ mod tests {
 
     #[tokio::test]
     async fn backup_key_has_the_same_protected_dacl_as_the_active_key() {
+        check_backup_key_dacl("privkey.pem", certpull_core::FileNames::default()).await;
+        let names =
+            certpull_core::FileNames::new(None, None, None, Some("server.key".into())).unwrap();
+        check_backup_key_dacl("server.key", names).await;
+    }
+
+    async fn check_backup_key_dacl(key_name: &str, names: certpull_core::FileNames) {
         let directory = tempfile::tempdir().unwrap();
         let store = super::super::FileStore::new(
             directory.path().into(),
             Some("NT AUTHORITY\\LOCAL SERVICE".into()),
-        );
+        )
+        .with_file_names(names);
         store
             .write_all(super::super::tests::sample())
             .await
@@ -500,8 +508,8 @@ mod tests {
             .await
             .unwrap();
 
-        let active_key = File::open(directory.path().join("privkey.pem")).unwrap();
-        let backup_key = File::open(directory.path().join("backup/privkey.pem")).unwrap();
+        let active_key = File::open(directory.path().join(key_name)).unwrap();
+        let backup_key = File::open(directory.path().join("backup").join(key_name)).unwrap();
         let dacl = file_dacl(&backup_key).unwrap();
         assert!(dacl.starts_with("D:P"));
         assert_eq!(dacl, file_dacl(&active_key).unwrap());

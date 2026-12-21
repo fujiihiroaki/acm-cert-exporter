@@ -134,6 +134,7 @@ async fn execute(settings: settings::Settings) -> Result<Outcome, ExportError> {
     let store = FileStore::new(settings.output_dir);
     #[cfg(windows)]
     let store = FileStore::new(settings.output_dir, settings.server_account);
+    let store = store.with_file_names(settings.file_names);
     run(&source, &store, &Restarter(settings.web_server)).await
 }
 
