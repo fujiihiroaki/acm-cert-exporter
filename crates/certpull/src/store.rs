@@ -1,5 +1,5 @@
 use std::{
-    fs,
+    fs::{self, Metadata},
     io::{self, Write},
     path::{Path, PathBuf},
 };
@@ -197,13 +197,24 @@ impl<P: FilePlatform> StorageOperations for FileOperations<'_, P> {
 }
 
 fn interrupted(directory: &Path) -> io::Result<bool> {
-    match fs::symlink_metadata(directory.join(IN_PROGRESS)) {
-        Ok(metadata) if metadata.is_file() && !platform::is_link(&metadata) => Ok(true),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "保存中の印が不正です",
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+    regular_file_present(&directory.join(IN_PROGRESS), || {
+        io::Error::new(io::ErrorKind::InvalidData, "保存中の印が不正です")
+    })
+}
+
+fn regular_file_present(path: &Path, invalid_path: fn() -> io::Error) -> io::Result<bool> {
+    match metadata(path, invalid_path)? {
+        Some(entry) if entry.is_file() => Ok(true),
+        Some(_) => Err(invalid_path()),
+        None => Ok(false),
+    }
+}
+
+fn metadata(path: &Path, invalid_path: fn() -> io::Error) -> io::Result<Option<Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(entry) if platform::is_link(&entry) => Err(invalid_path()),
+        Ok(entry) => Ok(Some(entry)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -272,6 +283,66 @@ mod tests {
             assert!(saved == bytes.as_bytes(), "{name}");
         }
         assert_eq!(directory.path().read_dir().unwrap().count(), 4);
+    }
+
+    #[tokio::test]
+    async fn first_save_leaves_an_unrelated_backup_directory_untouched() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let backup = path.join("backup");
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("unrelated"), b"keep").unwrap();
+
+        store(path).write_all(sample()).await.unwrap();
+
+        assert_eq!(fs::read(backup.join("unrelated")).unwrap(), b"keep");
+        assert_eq!(backup.read_dir().unwrap().count(), 1);
+        assert_eq!(
+            fs::read_to_string(path.join(LEAF_NAME)).unwrap(),
+            sample().certificate
+        );
+    }
+
+    #[tokio::test]
+    async fn saving_under_a_new_leaf_name_leaves_an_unrelated_backup_file_untouched() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        existing_generation(path);
+        let backup = path.join("backup");
+        fs::write(&backup, b"keep").unwrap();
+        let names = FileNames::new(Some("server.crt".into()), None, None, None).unwrap();
+
+        store(path)
+            .with_file_names(names)
+            .write_all(sample())
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read(&backup).unwrap(), b"keep");
+        assert_eq!(fs::read_to_string(path.join(LEAF_NAME)).unwrap(), OLD_LEAF);
+        assert_eq!(
+            fs::read_to_string(path.join("server.crt")).unwrap(),
+            sample().certificate
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_after_interrupted_save_leaves_an_unused_backup_untouched() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        existing_generation(path);
+        let backup = path.join("backup");
+        fs::write(&backup, b"keep").unwrap();
+        fs::write(path.join(IN_PROGRESS), b"").unwrap();
+
+        store(path).write_all(sample()).await.unwrap();
+
+        assert_eq!(fs::read(&backup).unwrap(), b"keep");
+        assert_eq!(
+            fs::read_to_string(path.join(LEAF_NAME)).unwrap(),
+            sample().certificate
+        );
+        assert!(!path.join(IN_PROGRESS).exists());
     }
 
     #[tokio::test]
@@ -355,6 +426,7 @@ mod tests {
         assert!(matches!(
             store.current_serial().await,
             Err(ExportError::ReadCurrent(error)) if error.kind() == io::ErrorKind::InvalidData
+                && error.to_string() == "保存中の印が不正です"
         ));
         assert!(matches!(
             store.write_all(sample()).await,

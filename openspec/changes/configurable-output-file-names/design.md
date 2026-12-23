@@ -25,6 +25,26 @@
 - **設定の形**: `[file_names]` テーブルに `cert`、`chain`、`fullchain`、`privkey` を任意項目として持つ。環境変数による指定は設けない。ファイル名は配置先ごとに固定する性質の値で、実行ごとに変える用途がないため、設定ファイルだけにする。代替案: 平坦なキーは、将来の項目と名前が混ざるため採らない。
 - **ログ**: ファイル名自体は秘密ではないので、保存ログに設定した名前を出してよい。秘密鍵の内容は引き続き出さない。
 
+## 主要な型とシグネチャ
+
+- `FileNames`: 検証済みの名前を保持する `pub struct FileNames([Cow<'static, str>; 4]);`。既定名は借用し、設定された名前は所有する。
+  - `pub fn new(cert: Option<String>, chain: Option<String>, fullchain: Option<String>, privkey: Option<String>) -> Result<Self, FileNameError>`
+  - `pub const INTERNAL_PREFIX: &str = ".certpull-";`
+  - `pub const BACKUP_DIR: &str = "backup";`
+- `FileKind`: 既存の `name()` は維持し、設定名と設定項目名の取得メソッドを追加する。
+  - `pub fn file_name(self, names: &FileNames) -> &str`
+  - `pub const fn setting(self) -> &'static str`
+- `StorageOperations`: 保存中の印を管理するフックを追加する。既定実装はどちらも何もせず `Ok(())` を返す。
+  - `fn begin_replace(&self) -> Result<(), ExportError>`
+  - `fn finish_replace(&self) -> Result<(), ExportError>`
+
+### エラー型 (thiserror)
+
+`FileNameError` は `thiserror::Error` を実装し、設定値そのものではなく、不正な設定項目名を返す。
+
+- `Invalid(&'static str)`: 無効または予約済みの名前が指定された項目。
+- `Duplicate(&'static str, &'static str)`: 同じ出力名を使う2つの項目。
+
 ## Risks / Trade-offs
 
 - [名前の変更後に旧鍵が残る] → README に、旧名のファイル (特に秘密鍵) を手で削除する必要があると書く。
