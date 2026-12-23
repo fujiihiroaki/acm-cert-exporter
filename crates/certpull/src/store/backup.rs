@@ -1,12 +1,12 @@
 use std::{
-    fs::{self, Metadata},
+    fs,
     io::{self, Read, Write},
     path::Path,
 };
 
 use certpull_core::{FileKind, FileNames, certificate_serial};
 
-use super::{FilePlatform, interrupted, platform};
+use super::{FilePlatform, interrupted, metadata, platform, regular_file_present};
 #[cfg(test)]
 use super::{KEY_NAME, LEAF_NAME};
 
@@ -34,6 +34,9 @@ pub(super) fn prepare(
     recover(&backup, &previous)?;
     remove_staging(&staging)?;
 
+    if interrupted(directory)? || metadata(&leaf, invalid_path)?.is_none() {
+        return Ok(None);
+    }
     let backup_serial = if directory_exists(&backup)? {
         let layout = validate_generation(&backup)?;
         let backed_up = serial(&backup.join(FileKind::Certificate.file_name(&layout)))?;
@@ -41,9 +44,6 @@ pub(super) fn prepare(
     } else {
         None
     };
-    if interrupted(directory)? || metadata(&leaf)?.is_none() {
-        return Ok(None);
-    }
     let current_serial = serial(&leaf)?;
     Ok(Some((current_serial, backup_serial)))
 }
@@ -55,7 +55,7 @@ pub(super) fn create(
 ) -> io::Result<()> {
     let mut incomplete = false;
     for kind in FileKind::ALL {
-        if !regular_file_present(&directory.join(kind.file_name(names)))? {
+        if !regular_file_present(&directory.join(kind.file_name(names)), invalid_path)? {
             if kind == FileKind::Certificate {
                 return Err(invalid_path());
             }
@@ -171,7 +171,7 @@ fn remove_staging(staging: &Path) -> io::Result<()> {
 
 fn validate_generation(path: &Path) -> io::Result<FileNames> {
     let layout = path.join(LAYOUT);
-    let has_layout = regular_file_present(&layout)?;
+    let has_layout = regular_file_present(&layout, invalid_path)?;
     let names = if has_layout {
         let value = fs::read_to_string(layout)?;
         let mut lines = value.lines();
@@ -207,35 +207,18 @@ fn serial(path: &Path) -> io::Result<String> {
 }
 
 fn require_file(path: &Path) -> io::Result<()> {
-    if regular_file_present(path)? {
+    if regular_file_present(path, invalid_path)? {
         Ok(())
     } else {
         Err(invalid_path())
     }
 }
 
-fn regular_file_present(path: &Path) -> io::Result<bool> {
-    match metadata(path)? {
-        Some(entry) if entry.is_file() => Ok(true),
-        Some(_) => Err(invalid_path()),
-        None => Ok(false),
-    }
-}
-
 fn directory_exists(path: &Path) -> io::Result<bool> {
-    match metadata(path)? {
+    match metadata(path, invalid_path)? {
         Some(entry) if entry.is_dir() => Ok(true),
         Some(_) => Err(invalid_path()),
         None => Ok(false),
-    }
-}
-
-fn metadata(path: &Path) -> io::Result<Option<Metadata>> {
-    match fs::symlink_metadata(path) {
-        Ok(entry) if platform::is_link(&entry) => Err(invalid_path()),
-        Ok(entry) => Ok(Some(entry)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
     }
 }
 

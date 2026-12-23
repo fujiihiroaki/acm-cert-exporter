@@ -25,6 +25,7 @@
 
 ## Impact
 
+- 破壊的変更: なし。`certpull-core` の既存の公開 API は維持し、`StorageOperations` に追加するメソッドにはデフォルト実装を用意する。CLI 引数と DB スキーマは変更しない。新しい `[file_names]` は任意で、未指定時は従来の出力名を使う。
 - `crates/certpull-core/src/storage.rs` の `FileKind` と、`crates/certpull/src/store*` のファイル名定数・バックアップ・復旧処理。
 - 設定の読み込みと検証 (`crates/certpull` の config)。
 - `README.md`、`examples/certpull.toml`、`examples/windows/certpull.toml`。
