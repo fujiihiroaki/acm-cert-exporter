@@ -34,9 +34,25 @@ pub(super) fn remove_file(path: &Path) -> io::Result<()> {
 }
 
 pub(super) fn private_file(directory: &Path) -> io::Result<NamedTempFile> {
-    super::staging()
-        .permissions(Permissions::from_mode(0o600))
-        .tempfile_in(directory)
+    private_file_with(|| {
+        super::staging()
+            .permissions(Permissions::from_mode(0o600))
+            .tempfile_in(directory)
+    })
+}
+
+fn private_file_with(
+    create: impl FnOnce() -> io::Result<NamedTempFile>,
+) -> io::Result<NamedTempFile> {
+    let file = create()?;
+    let mode = file.as_file().metadata()?.permissions().mode() & 0o7777;
+    if mode & !0o600 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "秘密鍵用のファイルに 0600 以下の権限が適用されていません",
+        ));
+    }
+    Ok(file)
 }
 
 pub(super) fn persist(temp: TempPath, target: &Path) -> io::Result<()> {
@@ -47,6 +63,22 @@ pub(super) fn persist(temp: TempPath, target: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use certpull_core::CertificateStore;
+
+    #[test]
+    fn rejects_a_staged_key_file_if_the_filesystem_did_not_apply_the_requested_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = super::super::staging()
+            .tempfile_in(directory.path())
+            .unwrap();
+        file.as_file()
+            .set_permissions(Permissions::from_mode(0o644))
+            .unwrap();
+
+        let error = private_file_with(|| Ok(file)).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(directory.path().read_dir().unwrap().count(), 0);
+    }
 
     #[tokio::test]
     async fn private_key_has_mode_0600_before_writing_and_after_replacement() {

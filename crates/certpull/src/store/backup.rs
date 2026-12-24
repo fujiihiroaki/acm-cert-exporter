@@ -36,7 +36,12 @@ pub(super) fn prepare(
     recover(&backup, &previous)?;
     remove_staging(&staging)?;
 
-    if interrupted(directory)? || metadata(&leaf, invalid_path)?.is_none() {
+    let save_interrupted = interrupted(directory)?;
+    if metadata(&leaf, invalid_path)?.is_none() {
+        return Ok(None);
+    }
+    // 4ファイルの置き換え後、印の削除前に中断した場合もある。
+    if save_interrupted && !is_backup_candidate(directory, names)? {
         return Ok(None);
     }
     let backup_serial = if directory_exists(&backup)? {
@@ -54,11 +59,7 @@ pub(super) fn prepare(
     Ok(Some((current_serial, backup_serial)))
 }
 
-pub(super) fn create(
-    directory: &Path,
-    names: &FileNames,
-    platform: &impl FilePlatform,
-) -> io::Result<()> {
+fn is_backup_candidate(directory: &Path, names: &FileNames) -> io::Result<bool> {
     let mut incomplete = false;
     for kind in FileKind::ALL {
         if !regular_file_present(&directory.join(kind.file_name(names)), invalid_path)? {
@@ -70,11 +71,22 @@ pub(super) fn create(
     }
     if incomplete {
         tracing::warn!("現行の PEM が不足しているためバックアップを作成しません");
-        return Ok(());
+        return Ok(false);
     }
     let leaf = fs::read(directory.join(FileKind::Certificate.file_name(names)))?;
     if !generation_matches(directory, names, &leaf)? {
         tracing::warn!("現行の PEM が整合しないためバックアップを作成しません");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+pub(super) fn create(
+    directory: &Path,
+    names: &FileNames,
+    platform: &impl FilePlatform,
+) -> io::Result<()> {
+    if !is_backup_candidate(directory, names)? {
         return Ok(());
     }
 

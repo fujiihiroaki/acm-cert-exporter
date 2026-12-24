@@ -512,6 +512,51 @@ fn failed_replacement_is_retried_on_the_next_run() {
 }
 
 #[test]
+fn recovery_backs_up_a_complete_generation_with_a_leftover_save_marker() {
+    for had_older_backup in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let saved = root.join("certificates");
+        let backup = saved.join("backup");
+        if had_older_backup {
+            assert_export(root, ORIGINAL);
+        }
+        assert_export(root, RENEWED);
+        assert_eq!(backup.exists(), had_older_backup);
+        let marker = saved.join(".certpull-save-in-progress");
+        fs::write(&marker, []).unwrap();
+
+        assert_export(root, ORIGINAL);
+
+        assert_files(&saved, ORIGINAL);
+        assert_files(&backup, RENEWED);
+        assert_layout(&saved, true);
+    }
+}
+
+#[test]
+fn recovery_reuses_a_same_serial_backup_with_a_leftover_save_marker() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let saved = root.join("certificates");
+    let backup = saved.join("backup");
+    assert_export(root, ORIGINAL);
+    assert_export(root, RENEWED);
+    assert_files(&backup, ORIGINAL);
+    for name in PEM_FILES {
+        fs::copy(backup.join(name), saved.join(name)).unwrap();
+    }
+    let before = snapshot_saved_files(&backup);
+    fs::write(saved.join(".certpull-save-in-progress"), []).unwrap();
+
+    assert_export(root, RENEWED);
+
+    assert_files(&saved, RENEWED);
+    assert_saved_files_unchanged(&backup, before);
+    assert_layout(&saved, true);
+}
+
+#[test]
 fn renewal_restores_missing_pem_without_overwriting_an_existing_backup() {
     for had_backup in [false, true] {
         let directory = tempfile::tempdir().unwrap();

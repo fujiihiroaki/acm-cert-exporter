@@ -525,7 +525,8 @@ mod tests {
         assert_eq!(file_dacl(key.as_file()).unwrap(), expected);
 
         let store = super::super::FileStore::new(directory.path().into())
-            .with_server_account(Some(server.into()));
+            .with_validated_server_account(Some(server))
+            .unwrap();
         store
             .write_all(super::super::tests::sample())
             .await

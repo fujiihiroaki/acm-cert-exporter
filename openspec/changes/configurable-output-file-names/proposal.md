@@ -31,6 +31,8 @@
 - 破壊的変更: 従来は無視していた未知の TOML キーと未知の `CERTPULL_` 環境変数を拒否する。移行時に既存の設定や実行環境から該当する項目を取り除く。`[file_names]` に対する環境変数の指定は引き続き無視する。
 - `certpull-core` の既存の公開 API は維持し、`StorageOperations` に追加するメソッドにはデフォルト実装を用意する。CLI 引数と DB スキーマは変更しない。新しい `[file_names]` は任意で、未指定時は従来の出力名を使う。
 - `crates/certpull-core/src/storage.rs` の `FileKind` と、`crates/certpull/src/store*` のファイル名定数・バックアップ・復旧処理。
+- `certpull` の直接依存に `rustls`（`aws_lc_rs` 機能、`Apache-2.0 OR ISC OR MIT`）を追加し、証明書の公開鍵と秘密鍵の対応を確認する。
+- `certpull` の通常の依存に `pkcs8`（`pem` 機能、`Apache-2.0 OR MIT`）を追加し、整合性確認のため保存済みの秘密鍵 PEM をデコードする。
 - 設定の読み込みと検証 (`crates/certpull` の config)。
 - `README.md`、`examples/certpull.toml`、`examples/windows/certpull.toml`。
 - 結合テスト (`crates/certpull/tests/cli.rs`) に、名前を変えた保存、バックアップ、検証エラーのテストを追加する。

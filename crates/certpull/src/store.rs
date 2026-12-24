@@ -38,14 +38,7 @@ pub struct FileStore {
     directory: PathBuf,
     names: FileNames,
     #[cfg(windows)]
-    server_account: Option<ServerAccount>,
-}
-
-#[cfg(windows)]
-#[derive(Clone)]
-enum ServerAccount {
-    Name(String),
-    Sid(String),
+    server_sid: Option<String>,
 }
 
 impl FileStore {
@@ -54,23 +47,14 @@ impl FileStore {
             directory,
             names: FileNames::default(),
             #[cfg(windows)]
-            server_account: None,
+            server_sid: None,
         }
-    }
-
-    #[cfg(windows)]
-    pub fn with_server_account(mut self, server_account: Option<String>) -> Self {
-        self.server_account = server_account.map(ServerAccount::Name);
-        self
     }
 
     /// 証明書や保存先を操作する前に、Windows のアカウントを解決する。
     #[cfg(windows)]
     pub fn with_validated_server_account(mut self, account: Option<&str>) -> io::Result<Self> {
-        self.server_account = account
-            .map(platform::account_sid)
-            .transpose()?
-            .map(ServerAccount::Sid);
+        self.server_sid = account.map(platform::account_sid).transpose()?;
         Ok(self)
     }
 
@@ -115,17 +99,10 @@ impl CertificateStore for FileStore {
         let directory = self.directory.clone();
         let names = self.names.clone();
         #[cfg(windows)]
-        let server_account = self.server_account.clone();
+        let server_sid = self.server_sid.clone();
         tokio::task::spawn_blocking(move || {
             #[cfg(windows)]
-            let create_key = |path: &Path| match &server_account {
-                Some(ServerAccount::Name(name)) => {
-                    let sid = platform::account_sid(name)?;
-                    platform::private_file(path, Some(&sid))
-                }
-                Some(ServerAccount::Sid(sid)) => platform::private_file(path, Some(sid)),
-                None => platform::private_file(path, None),
-            };
+            let create_key = |path: &Path| platform::private_file(path, server_sid.as_deref());
             #[cfg(unix)]
             let create_key = platform::private_file;
             save(&directory, &names, cert, create_key)
@@ -447,13 +424,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_after_interrupted_save_leaves_an_unused_backup_untouched() {
+    async fn retry_after_interrupted_save_with_mixed_files_leaves_an_unused_backup_untouched() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
         existing_generation(path);
         let backup = path.join("backup");
         fs::write(&backup, b"keep").unwrap();
         fs::write(path.join(IN_PROGRESS), b"").unwrap();
+        fs::write(path.join(CHAIN_NAME), b"new chain\n").unwrap();
 
         store(path).write_all(sample()).await.unwrap();
 

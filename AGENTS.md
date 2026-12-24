@@ -9,7 +9,7 @@
 - リポジトリ直下の `Cargo.toml` が、次の2つの crate をまとめる Cargo Workspace のマニフェストです。
 - `crates/certpull-core/`: ドメインロジック (更新の判定、保存手順)。AWS SDK に依存させない。
 - `crates/certpull/`: バイナリ。AWS SDK、設定、OS 依存の実装。
-- `tests/`: 結合テスト。単体テストは各コードと同じファイルの `#[cfg(test)]` モジュールに置く。
+- `crates/certpull/tests/`: 結合テスト。単体テストは各コードと同じファイルの `#[cfg(test)]` モジュールに置く。
 - `openspec/`: 変更の提案、設計、仕様。
 - `.serena/`: Serena のローカル設定。機能開発では手で編集しない。
 
@@ -40,7 +40,7 @@
 - バグ修正や新しいコードパスには必ずテストを追加する。
 
 ## コミットとプルリクエストの指針
-- 履歴は `Initial commit` のみで、規約はまだない。短い命令形の件名(例: `Add ACM export command`)を使う。Conventional Commits のプレフィックスは任意。
+- 短い命令形の件名(例: `Add ACM export command`)を使う。Conventional Commits のプレフィックスは任意。
 - PR には変更内容と動機、関連 Issue、テスト方法を書く。`fmt`、`clippy`、`test` をすべて通すこと。
 
 ## セキュリティと設定のヒント
