@@ -10,7 +10,10 @@ use std::{
 use certpull_core::CommandFailure;
 use tokio::{process::Command, time::timeout_at};
 use windows::{
-    Win32::Foundation::ERROR_SERVICE_SPECIFIC_ERROR,
+    Win32::Foundation::{
+        ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_NOT_ACTIVE,
+        ERROR_SERVICE_REQUEST_TIMEOUT, ERROR_SERVICE_SPECIFIC_ERROR, WIN32_ERROR,
+    },
     Win32::System::Services::{
         CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
         SC_HANDLE, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_CONTINUE_PENDING,
@@ -177,7 +180,27 @@ fn restart_service(
             SERVICE_START_PENDING | SERVICE_PAUSE_PENDING | SERVICE_CONTINUE_PENDING => wait()?,
             _ => {
                 budget.begin_stop()?;
-                service.stop()?;
+                match service.stop() {
+                    Ok(()) => {}
+                    Err(CommandFailure::Service { code, .. })
+                        if code == ERROR_SERVICE_NOT_ACTIVE.0 as i32 =>
+                    {
+                        break;
+                    }
+                    Err(error @ CommandFailure::Service { code, .. })
+                        if code == ERROR_SERVICE_CANNOT_ACCEPT_CTRL.0 as i32 =>
+                    {
+                        match query()?.dwCurrentState {
+                            SERVICE_STOPPED => break,
+                            SERVICE_STOP_PENDING => wait()?,
+                            _ => return Err(error),
+                        }
+                    }
+                    // 停止要求への応答がなくても、サービスが後から停止することがある。
+                    Err(CommandFailure::Service { code, .. })
+                        if code == ERROR_SERVICE_REQUEST_TIMEOUT.0 as i32 => {}
+                    Err(error) => return Err(error),
+                }
                 while query()?.dwCurrentState != SERVICE_STOPPED {
                     wait()?;
                 }
@@ -186,7 +209,12 @@ fn restart_service(
         }
     }
     budget.remaining()?;
-    service.start()?;
+    match service.start() {
+        Ok(()) => {}
+        Err(CommandFailure::Service { code, .. })
+            if code == ERROR_SERVICE_ALREADY_RUNNING.0 as i32 => {}
+        Err(error) => return Err(error),
+    }
     loop {
         let status = query()?;
         match status.dwCurrentState {
@@ -207,7 +235,9 @@ fn restart_service(
     }
 }
 
-struct ScHandle(SC_HANDLE, fn(SC_HANDLE));
+struct ScHandle {
+    raw: SC_HANDLE,
+}
 
 impl ScHandle {
     fn open(name: &str, budget: &Budget) -> Result<Self, CommandFailure> {
@@ -216,29 +246,25 @@ impl ScHandle {
         // SAFETY: NULL はローカルの既定 SCM を指定する。成功時は所有ハンドルを受け取る。
         let manager = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
             .map_err(|err| scm_error("OpenSCManagerW", err))?;
-        let manager = Self(manager, close_handle);
+        let manager = Self { raw: manager };
         budget.remaining()?;
         // SAFETY: manager は有効で、name は呼び出し中有効な NUL 終端 UTF-16 文字列。
         let service = unsafe {
             OpenServiceW(
-                manager.0,
+                manager.raw,
                 PCWSTR(name.as_ptr()),
                 SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS,
             )
         }
         .map_err(|err| scm_error("OpenServiceW", err))?;
-        Ok(Self(service, close_handle))
+        Ok(Self { raw: service })
     }
-}
-
-fn close_handle(handle: SC_HANDLE) {
-    // SAFETY: 成功した Open 呼び出しの所有ハンドルを Drop で一度だけ閉じる。
-    let _ = unsafe { CloseServiceHandle(handle) };
 }
 
 impl Drop for ScHandle {
     fn drop(&mut self) {
-        (self.1)(self.0);
+        // SAFETY: 成功した Open 呼び出しの所有ハンドルを Drop で一度だけ閉じる。
+        let _ = unsafe { CloseServiceHandle(self.raw) };
     }
 }
 
@@ -255,49 +281,44 @@ impl Service for ScHandle {
             )
         };
         // SAFETY: ハンドルと出力バッファは呼び出し中有効で、必要なサイズを満たす。
-        unsafe { QueryServiceStatusEx(self.0, SC_STATUS_PROCESS_INFO, Some(buffer), &mut needed) }
-            .map_err(|err| scm_error("QueryServiceStatusEx", err))?;
+        unsafe {
+            QueryServiceStatusEx(self.raw, SC_STATUS_PROCESS_INFO, Some(buffer), &mut needed)
+        }
+        .map_err(|err| scm_error("QueryServiceStatusEx", err))?;
         Ok(status)
     }
 
     fn stop(&self) -> Result<(), CommandFailure> {
         let mut status = SERVICE_STATUS::default();
         // SAFETY: ハンドルは SERVICE_STOP を持ち、status は書き込み可能。
-        unsafe { ControlService(self.0, SERVICE_CONTROL_STOP, &mut status) }
+        unsafe { ControlService(self.raw, SERVICE_CONTROL_STOP, &mut status) }
             .map_err(|err| scm_error("ControlService(STOP)", err))
     }
 
     fn start(&self) -> Result<(), CommandFailure> {
         // SAFETY: ハンドルは SERVICE_START を持つ。追加のサービス引数は渡さない。
-        unsafe { StartServiceW(self.0, None) }.map_err(|err| scm_error("StartServiceW", err))
+        unsafe { StartServiceW(self.raw, None) }.map_err(|err| scm_error("StartServiceW", err))
     }
 }
 
 fn scm_error(operation: &'static str, error: Error) -> CommandFailure {
-    let hresult = error.code().0 as u32;
-    let code = if hresult & 0xffff_0000 == 0x8007_0000 {
-        (hresult & 0xffff) as i32
-    } else {
-        hresult as i32
-    };
+    let code = WIN32_ERROR::from_error(&error).map_or_else(|| error.code().0, |code| code.0 as i32);
     CommandFailure::Service { operation, code }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        cell::RefCell,
-        collections::VecDeque,
-        path::PathBuf,
-        sync::atomic::{AtomicBool, AtomicUsize},
+    use std::{cell::RefCell, collections::VecDeque, path::PathBuf, sync::atomic::AtomicBool};
+    use windows::Win32::{
+        Foundation::ERROR_ACCESS_DENIED, System::Services::SERVICE_STATUS_CURRENT_STATE,
     };
-    use windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE;
 
     struct FakeService {
         states: RefCell<VecDeque<SERVICE_STATUS_CURRENT_STATE>>,
         operations: RefCell<Vec<&'static str>>,
-        stop_fails: bool,
+        stop_error: Option<WIN32_ERROR>,
+        start_error: Option<WIN32_ERROR>,
         start_exit_codes: (u32, u32),
     }
 
@@ -306,7 +327,8 @@ mod tests {
             Self {
                 states: states.into().into(),
                 operations: RefCell::default(),
-                stop_fails: false,
+                stop_error: None,
+                start_error: None,
                 start_exit_codes: (0, 0),
             }
         }
@@ -325,17 +347,17 @@ mod tests {
 
         fn stop(&self) -> Result<(), CommandFailure> {
             self.operations.borrow_mut().push("stop");
-            if self.stop_fails {
-                return Err(CommandFailure::Service {
-                    operation: "stop",
-                    code: 5,
-                });
+            if let Some(error) = self.stop_error {
+                return Err(scm_error("ControlService(STOP)", error.into()));
             }
             Ok(())
         }
 
         fn start(&self) -> Result<(), CommandFailure> {
             self.operations.borrow_mut().push("start");
+            if let Some(error) = self.start_error {
+                return Err(scm_error("StartServiceW", error.into()));
+            }
             Ok(())
         }
     }
@@ -367,6 +389,51 @@ mod tests {
                 } if code == expected
             ));
         }
+    }
+
+    #[test]
+    fn waits_for_running_when_another_operation_started_the_service() {
+        for (states, polls) in [
+            (vec![SERVICE_RUNNING], 0),
+            (vec![SERVICE_START_PENDING, SERVICE_RUNNING], 1),
+        ] {
+            let mut service = FakeService::new(
+                [SERVICE_RUNNING, SERVICE_STOPPED]
+                    .into_iter()
+                    .chain(states)
+                    .collect::<VecDeque<_>>(),
+            );
+            service.start_error = Some(ERROR_SERVICE_ALREADY_RUNNING);
+            let waits = std::cell::Cell::new(0);
+            restart_service(&service, &budget(), |_| waits.set(waits.get() + 1)).unwrap();
+            assert_eq!(waits.get(), polls);
+            assert!(service.states.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn reports_failure_if_the_service_does_not_reach_running() {
+        let mut service =
+            FakeService::new([SERVICE_STOPPED, SERVICE_START_PENDING, SERVICE_STOPPED]);
+        service.start_error = Some(ERROR_SERVICE_ALREADY_RUNNING);
+        service.start_exit_codes = (ERROR_ACCESS_DENIED.0, 0);
+        assert!(matches!(
+            restart_service(&service, &budget(), |_| {}),
+            Err(CommandFailure::Service {
+                operation: "SERVICE_RUNNING",
+                code: 5,
+            })
+        ));
+
+        let mut service = FakeService::new([SERVICE_STOPPED]);
+        service.start_error = Some(ERROR_ACCESS_DENIED);
+        assert!(matches!(
+            restart_service(&service, &budget(), |_| {}),
+            Err(CommandFailure::Service {
+                operation: "StartServiceW",
+                code: 5,
+            })
+        ));
     }
 
     #[test]
@@ -420,9 +487,79 @@ mod tests {
     }
 
     #[test]
+    fn cannot_accept_stop_when_another_operation_is_stopping_the_service() {
+        let mut service = FakeService::new([
+            SERVICE_RUNNING,
+            SERVICE_STOP_PENDING,
+            SERVICE_STOPPED,
+            SERVICE_START_PENDING,
+            SERVICE_RUNNING,
+        ]);
+        service.stop_error = Some(ERROR_SERVICE_CANNOT_ACCEPT_CTRL);
+        restart_service(&service, &budget(), |_| {}).unwrap();
+        assert_eq!(
+            *service.operations.borrow(),
+            [
+                "status", "stop", "status", "status", "start", "status", "status"
+            ]
+        );
+    }
+
+    #[test]
+    fn cannot_accept_stop_proceeds_if_already_stopped_but_not_if_still_running() {
+        let mut stopped = FakeService::new([SERVICE_RUNNING, SERVICE_STOPPED, SERVICE_RUNNING]);
+        stopped.stop_error = Some(ERROR_SERVICE_CANNOT_ACCEPT_CTRL);
+        restart_service(&stopped, &budget(), |_| {}).unwrap();
+        assert_eq!(
+            *stopped.operations.borrow(),
+            ["status", "stop", "status", "start", "status"]
+        );
+
+        let mut running = FakeService::new([SERVICE_RUNNING, SERVICE_RUNNING]);
+        running.stop_error = Some(ERROR_SERVICE_CANNOT_ACCEPT_CTRL);
+        assert!(matches!(
+            restart_service(&running, &budget(), |_| {}),
+            Err(CommandFailure::Service { code, .. }) if code == ERROR_SERVICE_CANNOT_ACCEPT_CTRL.0 as i32
+        ));
+        assert_eq!(*running.operations.borrow(), ["status", "stop", "status"]);
+    }
+
+    #[test]
+    fn a_stop_request_timeout_polls_until_stopped_then_starts() {
+        let mut service = FakeService::new([
+            SERVICE_RUNNING,
+            SERVICE_RUNNING,
+            SERVICE_STOP_PENDING,
+            SERVICE_STOPPED,
+            SERVICE_START_PENDING,
+            SERVICE_RUNNING,
+        ]);
+        service.stop_error = Some(ERROR_SERVICE_REQUEST_TIMEOUT);
+        restart_service(&service, &budget(), |_| {}).unwrap();
+        assert_eq!(
+            *service.operations.borrow(),
+            [
+                "status", "stop", "status", "status", "status", "start", "status", "status"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_service_that_stops_before_the_stop_request_is_started() {
+        let mut service =
+            FakeService::new([SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_RUNNING]);
+        service.stop_error = Some(ERROR_SERVICE_NOT_ACTIVE);
+        restart_service(&service, &budget(), |_| {}).unwrap();
+        assert_eq!(
+            *service.operations.borrow(),
+            ["status", "stop", "start", "status", "status"]
+        );
+    }
+
+    #[test]
     fn stop_error_or_cancellation_prevents_start() {
         let mut service = FakeService::new([SERVICE_RUNNING]);
-        service.stop_fails = true;
+        service.stop_error = Some(ERROR_ACCESS_DENIED);
         assert!(matches!(
             restart_service(&service, &budget(), |_| {}),
             Err(CommandFailure::Service { code: 5, .. })
@@ -449,12 +586,13 @@ mod tests {
             Duration::from_millis(200),
             Duration::from_secs(2),
             move |budget| {
-                let service = FakeService::new([
+                let mut service = FakeService::new([
                     SERVICE_RUNNING,
                     SERVICE_STOP_PENDING,
                     SERVICE_STOPPED,
                     SERVICE_RUNNING,
                 ]);
+                service.stop_error = Some(ERROR_SERVICE_REQUEST_TIMEOUT);
                 let result = restart_service(&service, budget, |_| {
                     thread::sleep(
                         budget.deadline.saturating_duration_since(Instant::now())
@@ -521,19 +659,6 @@ mod tests {
         assert!(matches!(error, CommandFailure::TimedOut));
         assert!(started.elapsed() < Duration::from_secs(2));
         tx.send(()).unwrap();
-    }
-
-    #[test]
-    fn drop_releases_the_handle_once_on_error() {
-        static CLOSES: AtomicUsize = AtomicUsize::new(0);
-        fn fail_with_handle() -> Result<(), CommandFailure> {
-            let _handle = ScHandle(SC_HANDLE::default(), |_| {
-                CLOSES.fetch_add(1, Ordering::Relaxed);
-            });
-            Err(CommandFailure::TimedOut)
-        }
-        assert!(fail_with_handle().is_err());
-        assert_eq!(CLOSES.load(Ordering::Relaxed), 1);
     }
 
     #[test]

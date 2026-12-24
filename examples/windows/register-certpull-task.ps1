@@ -9,12 +9,16 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $action = New-ScheduledTaskAction -Execute $Exe -Argument ('--config "{0}"' -f $Config)
-$trigger = New-ScheduledTaskTrigger -Daily -At ([datetime]::Today.AddHours(3))
+$localStart = [datetime]::Today.AddHours(3)
+$trigger = New-ScheduledTaskTrigger -Daily -At $localStart
+# An offset-free boundary keeps the same local hour across DST changes.
+$trigger.StartBoundary = $localStart.ToString('s', [Globalization.CultureInfo]::InvariantCulture)
 $account = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-# -Elevated はアカウントを変更せず、タスクに最高の実行レベルを要求します。
+# -Elevated requests the highest run level without changing the account.
 $runLevel = if ($Elevated) { 'Highest' } else { 'Limited' }
 $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel $runLevel
-$settings = New-ScheduledTaskSettingsSet -Disable -MultipleInstances IgnoreNew
+$settings = New-ScheduledTaskSettingsSet -Disable -MultipleInstances IgnoreNew -StartWhenAvailable `
+    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 
 if ($PSCmdlet.ShouldProcess($TaskName, "Register disabled scheduled task (RunLevel: $runLevel)")) {
     $defaultRoot = 'C:\ProgramData\certpull'

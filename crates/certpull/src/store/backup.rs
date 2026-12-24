@@ -6,7 +6,9 @@ use std::{
 
 use certpull_core::{FileKind, FileNames, certificate_serial};
 
-use super::{FilePlatform, interrupted, metadata, platform, regular_file_present};
+use super::{
+    FilePlatform, generation_matches, interrupted, metadata, platform, regular_file_present,
+};
 #[cfg(test)]
 use super::{KEY_NAME, LEAF_NAME};
 
@@ -44,7 +46,11 @@ pub(super) fn prepare(
     } else {
         None
     };
-    let current_serial = serial(&leaf)?;
+    require_file(&leaf)?;
+    let Ok(current_serial) = certificate_serial(&fs::read(&leaf)?) else {
+        tracing::warn!("現行の証明書のシリアル番号を読み取れないためバックアップを作成しません");
+        return Ok(None);
+    };
     Ok(Some((current_serial, backup_serial)))
 }
 
@@ -64,6 +70,11 @@ pub(super) fn create(
     }
     if incomplete {
         tracing::warn!("現行の PEM が不足しているためバックアップを作成しません");
+        return Ok(());
+    }
+    let leaf = fs::read(directory.join(FileKind::Certificate.file_name(names)))?;
+    if !generation_matches(directory, names, &leaf)? {
+        tracing::warn!("現行の PEM が整合しないためバックアップを作成しません");
         return Ok(());
     }
 

@@ -96,7 +96,7 @@ binary = '/usr/sbin/nginx'  # Linux では任意。設定検証に使う実行�
 - 検証: Linux と同じく子プロセスで `nginx.exe -t` または `httpd.exe -t` を実行する (`binary` を使用)。
 - 操作: `OpenSCManagerW` → `OpenServiceW` (`SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS`) → `ControlService(SERVICE_CONTROL_STOP)` → `QueryServiceStatusEx` を 250 ミリ秒間隔でポーリングして `SERVICE_STOPPED` を待つ → `StartServiceW` → `SERVICE_RUNNING` を待つ。全体で 120 秒を超えたら失敗とする。すでに停止している場合は、停止の手順を飛ばして起動する。
 - 同じ実行が停止要求を送った場合のみ、120 秒を超えても最大 30 秒は起動に向けた処理を続ける。停止要求を出す前に通常の期限を確認し、復旧の猶予中に新たな停止要求は出さない。猶予中に `SERVICE_RUNNING` を確認できた場合も、実行結果はタイムアウトとする。
-- `unsafe`: FFI の呼び出しに必要で、利用者が承認済みである (AGENTS.md の「承認なしに unsafe を導入しない」を満たす)。範囲は `crates/certpull/src/restart/windows.rs` の SCM 呼び出しに限り、ハンドルは `Drop` を持つ RAII の型で閉じる。各 `unsafe` ブロックの直前に、成り立つ前提を `// SAFETY:` コメントで書く。ほかのモジュールには `unsafe` を持ち込まない。
+- `unsafe`: FFI の呼び出しに必要で、利用者が承認済みである (AGENTS.md の「承認なしに unsafe を導入しない」を満たす)。この変更での承認範囲は `crates/certpull/src/restart/windows.rs` の SCM 呼び出しに限り、ハンドルは `Drop` を持つ RAII の型で閉じる。各 `unsafe` ブロックの直前に、成り立つ前提を `// SAFETY:` コメントで書く。この変更では、ほかのモジュールに `unsafe` を追加しない。
 - 代替案: `sc.exe` を子プロセスで呼ぶ。`unsafe` は不要だが、停止の完了待ちの精度が低く、出力の言語依存もあるため採用しない。
 
 ### Cargo.toml の変更

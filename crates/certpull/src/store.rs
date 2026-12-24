@@ -8,7 +8,14 @@ use certpull_core::{
     CertificateStore, ExportError, ExportedCertificate, FileKind, FileNames, StorageOperations,
     certificate_serial, save_certificate,
 };
+use pkcs8::der::pem::Decoder;
+use rustls::{
+    crypto::aws_lc_rs::sign::any_supported_type,
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    sign::CertifiedKey,
+};
 use tempfile::{Builder, NamedTempFile, TempPath};
+use zeroize::Zeroizing;
 
 #[path = "store/backup.rs"]
 mod backup;
@@ -21,6 +28,7 @@ mod platform;
 mod platform;
 
 const IN_PROGRESS: &str = ".certpull-save-in-progress";
+const STAGING_RANDOM_LEN: usize = 16;
 #[cfg(test)]
 const LEAF_NAME: &str = FileKind::Certificate.name();
 #[cfg(test)]
@@ -30,25 +38,40 @@ pub struct FileStore {
     directory: PathBuf,
     names: FileNames,
     #[cfg(windows)]
-    server_account: Option<String>,
+    server_account: Option<ServerAccount>,
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+enum ServerAccount {
+    Name(String),
+    Sid(String),
 }
 
 impl FileStore {
-    #[cfg(unix)]
     pub fn new(directory: PathBuf) -> Self {
         Self {
             directory,
             names: FileNames::default(),
+            #[cfg(windows)]
+            server_account: None,
         }
     }
 
     #[cfg(windows)]
-    pub fn new(directory: PathBuf, server_account: Option<String>) -> Self {
-        Self {
-            directory,
-            names: FileNames::default(),
-            server_account,
-        }
+    pub fn with_server_account(mut self, server_account: Option<String>) -> Self {
+        self.server_account = server_account.map(ServerAccount::Name);
+        self
+    }
+
+    /// 証明書や保存先を操作する前に、Windows のアカウントを解決する。
+    #[cfg(windows)]
+    pub fn with_validated_server_account(mut self, account: Option<&str>) -> io::Result<Self> {
+        self.server_account = account
+            .map(platform::account_sid)
+            .transpose()?
+            .map(ServerAccount::Sid);
+        Ok(self)
     }
 
     pub fn with_file_names(mut self, names: FileNames) -> Self {
@@ -62,21 +85,25 @@ impl CertificateStore for FileStore {
         let directory = self.directory.clone();
         let names = self.names.clone();
         tokio::task::spawn_blocking(move || {
-            if interrupted(&directory).map_err(ExportError::ReadCurrent)? {
+            let interrupted = interrupted(&directory).map_err(ExportError::ReadCurrent)?;
+            remove_abandoned_staging(&directory).map_err(ExportError::Write)?;
+            let mut complete = true;
+            for kind in FileKind::ALL {
+                complete &= regular_file_present(&directory.join(kind.file_name(&names)), || {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "保存済みの PEM の種類が不正です",
+                    )
+                })
+                .map_err(ExportError::ReadCurrent)?;
+            }
+            if interrupted || !complete {
                 return Ok(None);
             }
-            let path = directory.join(FileKind::Certificate.file_name(&names));
-            let pem = match fs::read(path) {
-                Ok(pem) => pem,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(ExportError::ReadCurrent(error)),
-            };
-            for kind in [FileKind::Chain, FileKind::Fullchain, FileKind::PrivateKey] {
-                match fs::symlink_metadata(directory.join(kind.file_name(&names))) {
-                    Ok(_) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                    Err(error) => return Err(ExportError::ReadCurrent(error)),
-                }
+            let pem = fs::read(directory.join(FileKind::Certificate.file_name(&names)))
+                .map_err(ExportError::ReadCurrent)?;
+            if !generation_matches(&directory, &names, &pem).map_err(ExportError::ReadCurrent)? {
+                return Ok(None);
             }
             certificate_serial(&pem).map(Some)
         })
@@ -91,7 +118,14 @@ impl CertificateStore for FileStore {
         let server_account = self.server_account.clone();
         tokio::task::spawn_blocking(move || {
             #[cfg(windows)]
-            let create_key = |path: &Path| platform::private_file(path, server_account.as_deref());
+            let create_key = |path: &Path| match &server_account {
+                Some(ServerAccount::Name(name)) => {
+                    let sid = platform::account_sid(name)?;
+                    platform::private_file(path, Some(&sid))
+                }
+                Some(ServerAccount::Sid(sid)) => platform::private_file(path, Some(sid)),
+                None => platform::private_file(path, None),
+            };
             #[cfg(unix)]
             let create_key = platform::private_file;
             save(&directory, &names, cert, create_key)
@@ -101,10 +135,84 @@ impl CertificateStore for FileStore {
     }
 }
 
+fn generation_matches(directory: &Path, names: &FileNames, leaf: &[u8]) -> io::Result<bool> {
+    let chain = fs::read(directory.join(FileKind::Chain.file_name(names)))?;
+    let fullchain = fs::read(directory.join(FileKind::Fullchain.file_name(names)))?;
+    if fullchain.strip_prefix(leaf) != Some(chain.as_slice()) {
+        return Ok(false);
+    }
+    let Ok(cert) = CertificateDer::from_pem_slice(leaf) else {
+        return Ok(false);
+    };
+    let key_pem = Zeroizing::new(fs::read(
+        directory.join(FileKind::PrivateKey.file_name(names)),
+    )?);
+    let Ok(mut decoder) = Decoder::new_detect_wrap(key_pem.trim_ascii()) else {
+        return Ok(false);
+    };
+    // デコード途中で失敗した場合も、書き込み先を消去する。
+    let mut key_der = Zeroizing::new(vec![0; decoder.remaining_len()]);
+    let Ok(der) = decoder.decode(&mut key_der) else {
+        return Ok(false);
+    };
+    if !decoder.is_finished() {
+        return Ok(false);
+    }
+    let key = match decoder.type_label() {
+        "RSA PRIVATE KEY" => PrivateKeyDer::Pkcs1(der.into()),
+        "EC PRIVATE KEY" => PrivateKeyDer::Sec1(der.into()),
+        "PRIVATE KEY" => PrivateKeyDer::Pkcs8(der.into()),
+        _ => return Ok(false),
+    };
+    let Ok(signing_key) = any_supported_type(&key) else {
+        return Ok(false);
+    };
+    Ok(CertifiedKey::new(vec![cert], signing_key)
+        .keys_match()
+        .is_ok())
+}
+
 fn staging() -> Builder<'static, 'static> {
     let mut builder = Builder::new();
-    builder.prefix(FileNames::INTERNAL_PREFIX).rand_bytes(16);
     builder
+        .prefix(FileNames::INTERNAL_PREFIX)
+        .rand_bytes(STAGING_RANDOM_LEN);
+    builder
+}
+
+fn remove_abandoned_staging(directory: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(random) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(FileNames::INTERNAL_PREFIX))
+        else {
+            continue;
+        };
+        if random.len() != STAGING_RANDOM_LEN
+            || !random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        match entry.metadata() {
+            Ok(entry) if entry.is_file() && !platform::is_link(&entry) => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+        match platform::remove_file(&entry.path()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn save(
@@ -192,7 +300,7 @@ impl<P: FilePlatform> StorageOperations for FileOperations<'_, P> {
     }
 
     fn finish_replace(&self) -> Result<(), ExportError> {
-        fs::remove_file(self.directory.join(IN_PROGRESS)).map_err(ExportError::Write)
+        platform::remove_file(&self.directory.join(IN_PROGRESS)).map_err(ExportError::Write)
     }
 }
 
@@ -226,10 +334,14 @@ fn stage(mut file: NamedTempFile, bytes: &[u8]) -> Result<TempPath, ExportError>
 }
 
 #[cfg(test)]
+#[path = "../tests/fixtures/key.rs"]
+mod test_key;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use certpull_core::SecretPem;
-    use zeroize::Zeroizing;
+    use pkcs8::{LineEnding, der::SecretDocument};
     const CHAIN_NAME: &str = FileKind::Chain.name();
     const FULLCHAIN_NAME: &str = FileKind::Fullchain.name();
 
@@ -237,31 +349,39 @@ mod tests {
         ExportedCertificate {
             certificate: include_str!("../tests/fixtures/renewed.pem").into(),
             chain: "new chain\n".into(),
-            private_key: SecretPem::new(Zeroizing::new("synthetic private key\n".into())),
+            private_key: SecretPem::new(key_pem(0x22)),
         }
     }
 
     const OLD_LEAF: &str = include_str!("../tests/fixtures/leaf.pem");
 
-    pub(super) fn existing_generation(path: &Path) {
-        for (name, bytes) in [
+    const OLD_FULLCHAIN: &str = concat!(include_str!("../tests/fixtures/leaf.pem"), "old chain\n");
+
+    fn key_pem(seed: u8) -> Zeroizing<String> {
+        let der = Zeroizing::new(test_key::synthetic_key(seed));
+        SecretDocument::try_from(der.as_slice())
+            .unwrap()
+            .to_pem("PRIVATE KEY", LineEnding::LF)
+            .unwrap()
+    }
+
+    fn old_files(key: &str) -> [(&str, &str); 4] {
+        [
             (LEAF_NAME, OLD_LEAF),
             (CHAIN_NAME, "old chain\n"),
-            (FULLCHAIN_NAME, "old fullchain\n"),
-            (KEY_NAME, "synthetic old key\n"),
-        ] {
+            (FULLCHAIN_NAME, OLD_FULLCHAIN),
+            (KEY_NAME, key),
+        ]
+    }
+
+    pub(super) fn existing_generation(path: &Path) {
+        for (name, bytes) in old_files(&key_pem(0x11)) {
             fs::write(path.join(name), bytes).unwrap();
         }
     }
 
-    #[cfg(unix)]
     fn store(directory: &Path) -> FileStore {
         FileStore::new(directory.into())
-    }
-
-    #[cfg(windows)]
-    fn store(directory: &Path) -> FileStore {
-        FileStore::new(directory.into(), None)
     }
 
     #[tokio::test]
@@ -277,7 +397,7 @@ mod tests {
                 "fullchain.pem",
                 concat!(include_str!("../tests/fixtures/renewed.pem"), "new chain\n"),
             ),
-            ("privkey.pem", "synthetic private key\n"),
+            ("privkey.pem", &key_pem(0x22)),
         ] {
             let saved = fs::read(directory.path().join(name)).unwrap();
             assert!(saved == bytes.as_bytes(), "{name}");
@@ -352,12 +472,7 @@ mod tests {
         existing_generation(path);
         store(path).write_all(sample()).await.unwrap();
         let backup = path.join("backup");
-        for (name, bytes) in [
-            (LEAF_NAME, OLD_LEAF),
-            (CHAIN_NAME, "old chain\n"),
-            (FULLCHAIN_NAME, "old fullchain\n"),
-            (KEY_NAME, "synthetic old key\n"),
-        ] {
+        for (name, bytes) in old_files(&key_pem(0x11)) {
             assert!(
                 fs::read(backup.join(name)).unwrap() == bytes.as_bytes(),
                 "{name}"
@@ -398,12 +513,7 @@ mod tests {
                 store(path).write_all(sample()).await,
                 Err(ExportError::Backup(error)) if error.kind() == io::ErrorKind::InvalidData
             ));
-            for (name, bytes) in [
-                (LEAF_NAME, OLD_LEAF),
-                (CHAIN_NAME, "old chain\n"),
-                (FULLCHAIN_NAME, "old fullchain\n"),
-                (KEY_NAME, "synthetic old key\n"),
-            ] {
+            for (name, bytes) in old_files(&key_pem(0x11)) {
                 assert_eq!(fs::read(path.join(name)).unwrap(), bytes.as_bytes());
                 assert_eq!(fs::read(backup.join(name)).unwrap(), bytes.as_bytes());
             }
@@ -442,12 +552,7 @@ mod tests {
             ops.begin_replace(),
             Err(ExportError::Write(error)) if error.kind() == io::ErrorKind::InvalidData
         ));
-        for (name, bytes) in [
-            (LEAF_NAME, OLD_LEAF),
-            (CHAIN_NAME, "old chain\n"),
-            (FULLCHAIN_NAME, "old fullchain\n"),
-            (KEY_NAME, "synthetic old key\n"),
-        ] {
+        for (name, bytes) in old_files(&key_pem(0x11)) {
             assert_eq!(fs::read(path.join(name)).unwrap(), bytes.as_bytes());
         }
         assert!(path.join(IN_PROGRESS).is_dir());
@@ -471,7 +576,7 @@ mod tests {
 
         assert_eq!(fs::read(path.join("chain.pem")).unwrap(), b"new chain\n");
         assert_eq!(fs::read(path.join(LEAF_NAME)).unwrap(), OLD_LEAF.as_bytes());
-        assert!(fs::read(path.join(KEY_NAME)).unwrap() == b"synthetic old key\n");
+        assert!(fs::read(path.join(KEY_NAME)).unwrap() == key_pem(0x11).as_bytes());
         assert!(path.join(IN_PROGRESS).is_file());
         assert_eq!(path.read_dir().unwrap().count(), 6);
     }

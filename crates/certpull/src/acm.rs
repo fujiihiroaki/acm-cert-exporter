@@ -141,6 +141,15 @@ fn request_error<E: Error + ProvideErrorMetadata + 'static>(
     // 応答の文字列はそのまま出さず、既知のエラーだけを固定文言で示す。
     let reason = match error {
         SdkError::ServiceError(service) => match service.err().code() {
+            Some("ExpiredToken" | "ExpiredTokenException") => {
+                "AWS の認証情報の有効期限が切れています"
+            }
+            Some("InvalidClientTokenId" | "UnrecognizedClientException") => {
+                "AWS の認証情報が無効です"
+            }
+            Some("InvalidSignatureException" | "SignatureDoesNotMatch") => {
+                "AWS のリクエスト署名が無効です。認証情報とシステム時刻を確認してください"
+            }
             Some("AccessDenied" | "AccessDeniedException") => "アクセスが拒否されました",
             Some("ResourceNotFoundException") => "対象の証明書が見つかりません",
             Some("InvalidArnException") => "証明書 ARN が無効です",
@@ -381,6 +390,65 @@ mod tests {
 
         async fn apply(&self) -> Result<(), ExportError> {
             panic!("認証失敗後にサービスを操作しない");
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_rejected_credentials_without_echoing_aws_response_text() {
+        for (code, expected) in [
+            (
+                "ExpiredTokenException",
+                "AWS の認証情報の有効期限が切れています",
+            ),
+            ("ExpiredToken", "AWS の認証情報の有効期限が切れています"),
+            ("UnrecognizedClientException", "AWS の認証情報が無効です"),
+            ("InvalidClientTokenId", "AWS の認証情報が無効です"),
+            (
+                "InvalidSignatureException",
+                "AWS のリクエスト署名が無効です。認証情報とシステム時刻を確認してください",
+            ),
+            (
+                "SignatureDoesNotMatch",
+                "AWS のリクエスト署名が無効です。認証情報とシステム時刻を確認してください",
+            ),
+            ("AccessDeniedException", "アクセスが拒否されました"),
+            ("UnknownServiceError", "ACM がリクエストを拒否しました"),
+        ] {
+            let replay = || {
+                ReplayEvent::new(
+                    http::Request::new(SdkBody::empty()),
+                    http::Response::builder()
+                        .status(http::StatusCode::FORBIDDEN)
+                        .header("content-type", "application/x-amz-json-1.1")
+                        .body(SdkBody::from(
+                            serde_json::json!({
+                                "__type": code,
+                                "message": "synthetic-response-text"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+            };
+            let http = StaticReplayClient::new(vec![replay(), replay()]);
+            let source = mock_source(http.clone(), true).await;
+            let describe = run(&source, &Untouched, &Untouched).await.unwrap_err();
+            let export = source
+                .export(&Passphrase::generate().unwrap())
+                .await
+                .unwrap_err();
+            for (failure, operation) in [
+                (describe, "DescribeCertificate"),
+                (export, "ExportCertificate"),
+            ] {
+                assert_eq!(
+                    failure.to_string(),
+                    format!("AWS リクエストに失敗しました: {operation}: {expected}"),
+                    "{code}"
+                );
+                assert!(!format!("{failure:?}").contains("synthetic-response-text"));
+            }
+            assert_eq!(http.actual_requests().count(), 2);
         }
     }
 

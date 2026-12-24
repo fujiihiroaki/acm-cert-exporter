@@ -115,10 +115,14 @@ impl LogWriter {
         let worker = thread::Builder::new()
             .name("certpull-log".into())
             .spawn(move || {
+                let mut first_error = None;
                 while let Ok(Message::Line(bytes)) = receiver.recv() {
-                    write_line(&mut output, &bytes)?;
+                    if let Err(error) = write_line(&mut output, &bytes) {
+                        first_error.get_or_insert(error);
+                    }
                 }
-                output.flush()
+                let flush = output.flush();
+                first_error.map_or(flush, Err)
             })
             .map_err(|error| anyhow!("ログの書き込みスレッドを起動できませんでした: {error}"))?;
         Ok(Self {
@@ -332,6 +336,39 @@ mod tests {
         assert!(attempt.is_err());
         assert!(still_read_only);
         assert_eq!(fs::read(path).unwrap(), b"previous log\n");
+    }
+
+    #[test]
+    fn writes_later_lines_after_a_write_error_and_still_reports_failure() {
+        struct FailFirstWrite(Sender<Vec<u8>>);
+        impl Write for FailFirstWrite {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.send(bytes.to_vec()).unwrap();
+                if bytes == b"first\n" {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(bytes.len())
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (sender, receiver) = mpsc::channel();
+        let writer = LogWriter::start(FailFirstWrite(sender)).unwrap();
+        let queue = writer.queue();
+        (&queue).write_all(b"first\n").unwrap();
+        let second = (&queue).write_all(b"second\n");
+        assert_eq!(
+            writer.finish().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        second.unwrap();
+        assert_eq!(
+            receiver.into_iter().collect::<Vec<_>>(),
+            [b"first\n".to_vec(), b"second\n".to_vec()]
+        );
     }
 
     #[test]

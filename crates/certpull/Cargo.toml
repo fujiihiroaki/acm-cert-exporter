@@ -10,7 +10,8 @@ aws-credential-types = "1.3"
 aws-sdk-acm = { version = "1.132", default-features = false, features = ["default-https-client", "rt-tokio"] }
 certpull-core = { path = "../certpull-core" }
 config = { version = "0.15", default-features = false, features = ["toml"] }
-serde = { version = "1", features = ["derive"] }
+pkcs8 = { workspace = true, features = ["pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 tempfile = "3"
 time = { version = "0.3", default-features = false, features = ["formatting", "local-offset"] }
 tokio = { workspace = true, features = ["rt", "process", "time"] }

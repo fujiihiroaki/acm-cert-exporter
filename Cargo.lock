@@ -692,7 +692,7 @@ dependencies = [
  "http 1.6.0",
  "pkcs8",
  "rustix",
- "serde",
+ "rustls",
  "serde_json",
  "tempfile",
  "time",

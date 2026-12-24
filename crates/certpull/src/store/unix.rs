@@ -29,6 +29,10 @@ pub(super) fn remove_backup_dir(path: &Path) -> io::Result<()> {
     fs::remove_dir_all(path)
 }
 
+pub(super) fn remove_file(path: &Path) -> io::Result<()> {
+    fs::remove_file(path)
+}
+
 pub(super) fn private_file(directory: &Path) -> io::Result<NamedTempFile> {
     super::staging()
         .permissions(Permissions::from_mode(0o600))

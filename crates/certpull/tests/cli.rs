@@ -17,6 +17,10 @@ use pkcs8::{
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
+#[path = "fixtures/key.rs"]
+mod test_key;
+use test_key::synthetic_key;
+
 // 保存内容を区別するための合成データ。署名の検証には使わない。
 #[derive(Clone, Copy)]
 struct Generation {
@@ -130,7 +134,15 @@ fn run_mock_with(
     run_mock_command(cmd, replies)
 }
 
-fn run_mock_command(mut cmd: Command, replies: &[Reply]) -> (Output, Option<Zeroizing<Vec<u8>>>) {
+fn run_mock_command(cmd: Command, replies: &[Reply]) -> (Output, Option<Zeroizing<Vec<u8>>>) {
+    run_mock_command_with_export_hook(cmd, replies, || {})
+}
+
+fn run_mock_command_with_export_hook(
+    mut cmd: Command,
+    replies: &[Reply],
+    before_export_reply: impl FnOnce() + Send + 'static,
+) -> (Output, Option<Zeroizing<Vec<u8>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -138,6 +150,7 @@ fn run_mock_command(mut cmd: Command, replies: &[Reply]) -> (Output, Option<Zero
     let server = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut exported_passphrase = None;
+        let mut before_export_reply = Some(before_export_reply);
         for reply in replies {
             let mut stream = loop {
                 match listener.accept() {
@@ -173,6 +186,9 @@ fn run_mock_command(mut cmd: Command, replies: &[Reply]) -> (Output, Option<Zero
                 }
                 Reply::Export(generation) => {
                     assert_eq!(target, "CertificateManager.ExportCertificate");
+                    if let Some(hook) = before_export_reply.take() {
+                        hook();
+                    }
                     let passphrase = Zeroizing::new(
                         STANDARD
                             .decode(body["Passphrase"].as_str().unwrap())
@@ -224,16 +240,6 @@ fn read_request(stream: &mut TcpStream) -> (String, Value) {
     let mut bytes = Zeroizing::new(vec![0; length.unwrap()]);
     reader.read_exact(&mut bytes).unwrap();
     (target.unwrap(), serde_json::from_slice(&bytes).unwrap())
-}
-
-fn synthetic_key(key_byte: u8) -> Vec<u8> {
-    // テスト専用の合成 PKCS#8 DER。
-    let mut der = vec![
-        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
-        0x20,
-    ];
-    der.extend([key_byte; 32]);
-    der
 }
 
 fn encrypted_key(passphrase: &[u8], key_byte: u8) -> Zeroizing<String> {
@@ -371,6 +377,74 @@ fn example_config_exports_skips_unchanged_and_replaces_all_four_files_on_renewal
 }
 
 #[test]
+fn corrupt_current_certificate_warns_and_preserves_any_existing_backup() {
+    for had_backup in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let saved = root.join("certificates");
+        let backup = saved.join("backup");
+        assert_export(root, ORIGINAL);
+        let (generation, backup_before) = if had_backup {
+            assert_export(root, RENEWED);
+            (RENEWED, Some(snapshot_saved_files(&backup)))
+        } else {
+            (ORIGINAL, None)
+        };
+        let corrupt = "unparseable-certificate-fixture\n";
+        fs::write(saved.join("cert.pem"), corrupt).unwrap();
+        fs::write(
+            saved.join("fullchain.pem"),
+            [corrupt, generation.chain].concat(),
+        )
+        .unwrap();
+
+        let (output, _) = run_mock(
+            root,
+            &[Reply::Issued(generation), Reply::Export(generation)],
+        );
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{log}");
+        assert!(
+            log.contains("WARN")
+                && log.contains(
+                    "現行の証明書のシリアル番号を読み取れないためバックアップを作成しません"
+                ),
+            "{log}"
+        );
+        assert!(!log.contains(corrupt.trim_end()));
+        assert_files(&saved, generation);
+        assert_layout(&saved, had_backup);
+        if let Some(before) = backup_before {
+            assert_saved_files_unchanged(&backup, before);
+        }
+    }
+}
+
+#[test]
+fn malformed_private_key_is_replaced_even_when_the_serial_matches() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let saved = root.join("certificates");
+    assert_export(root, ORIGINAL);
+    fs::write(
+        saved.join("privkey.pem"),
+        "-----BEGIN PRIVATE KEY-----\nAAAA\nAA!A\n-----END PRIVATE KEY-----\n",
+    )
+    .unwrap();
+
+    let (output, _) = run_mock(root, &[Reply::Issued(ORIGINAL), Reply::Export(ORIGINAL)]);
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    assert!(
+        log.contains("現行の PEM が整合しないためバックアップを作成しません"),
+        "{log}"
+    );
+    assert!(!log.contains("AA!A"));
+    assert_files(&saved, ORIGINAL);
+    assert_layout(&saved, false);
+}
+
+#[test]
 fn failed_replacement_is_retried_on_the_next_run() {
     let directory = tempfile::tempdir().unwrap();
     let saved = directory.path().join("certificates");
@@ -390,20 +464,25 @@ fn failed_replacement_is_retried_on_the_next_run() {
     };
     #[cfg(unix)]
     let blocked = {
-        // バックアップ後の状態を作り、ディレクトリで fullchain.pem の置換を妨げる。
+        // 既存のバックアップを再利用させ、入れ替えの段階まで進める。
         fs::create_dir(&backup).unwrap();
         for name in PEM_FILES {
             fs::copy(saved.join(name), backup.join(name)).unwrap();
         }
-        let path = saved.join("fullchain.pem");
-        fs::remove_file(&path).unwrap();
-        fs::create_dir(&path).unwrap();
-        path
+        saved.join("fullchain.pem")
     };
-    let (output, _) = run_mock(
-        directory.path(),
-        &[Reply::Issued(RENEWED), Reply::Export(RENEWED)],
-    );
+    let replies = [Reply::Issued(RENEWED), Reply::Export(RENEWED)];
+    #[cfg(unix)]
+    let (output, _) = {
+        let path = blocked.clone();
+        run_mock_command_with_export_hook(command(directory.path()), &replies, move || {
+            // 現行 PEM の事前検査を通過した後で、置換だけを妨げる。
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+        })
+    };
+    #[cfg(windows)]
+    let (output, _) = run_mock(directory.path(), &replies);
     assert!(matches!(output.status.code(), Some(code) if code != 0));
     let log = std::str::from_utf8(&output.stderr).unwrap();
     assert!(log.contains("ERROR"));
@@ -470,7 +549,7 @@ fn renewal_restores_missing_pem_without_overwriting_an_existing_backup() {
 }
 
 #[test]
-fn renewal_rejects_an_invalid_pem_path_even_when_another_pem_is_missing() {
+fn renewal_rejects_an_invalid_pem_path_before_export_even_during_recovery() {
     let directory = tempfile::tempdir().unwrap();
     let saved = directory.path().join("certificates");
     assert_export(directory.path(), ORIGINAL);
@@ -478,19 +557,50 @@ fn renewal_rejects_an_invalid_pem_path_even_when_another_pem_is_missing() {
     fs::remove_file(saved.join("fullchain.pem")).unwrap();
     fs::create_dir(saved.join("fullchain.pem")).unwrap();
 
-    let (output, _) = run_mock(
-        directory.path(),
-        &[Reply::Issued(RENEWED), Reply::Export(RENEWED)],
-    );
+    let marker = saved.join(".certpull-save-in-progress");
+    for interrupted in [false, true] {
+        if interrupted {
+            fs::write(&marker, []).unwrap();
+        }
+        let (output, _) = run_mock(directory.path(), &[Reply::Issued(RENEWED)]);
+        assert!(!output.status.success());
+        let log = std::str::from_utf8(&output.stderr).unwrap();
+        assert!(
+            log.contains("保存済みの証明書の読み取りに失敗しました"),
+            "{log}"
+        );
+        assert!(!saved.join("chain.pem").exists());
+        assert!(saved.join("fullchain.pem").is_dir());
+        assert!(!saved.join("backup").exists());
+        assert_eq!(marker.exists(), interrupted);
+        assert_eq!(
+            fs::read(saved.join("cert.pem")).unwrap(),
+            ORIGINAL.leaf.as_bytes()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn matching_serial_with_a_symlinked_pem_is_rejected_before_export() {
+    let directory = tempfile::tempdir().unwrap();
+    let saved = directory.path().join("certificates");
+    assert_export(directory.path(), ORIGINAL);
+    let chain = saved.join("chain.pem");
+    let target = directory.path().join("chain-target.pem");
+    fs::rename(&chain, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &chain).unwrap();
+
+    let (output, _) = run_mock(directory.path(), &[Reply::Issued(ORIGINAL)]);
     assert!(!output.status.success());
     let log = std::str::from_utf8(&output.stderr).unwrap();
-    assert!(log.contains("証明書のバックアップに失敗しました"));
-    assert!(!saved.join("chain.pem").exists());
-    assert!(!saved.join("backup").exists());
-    assert_eq!(
-        fs::read(saved.join("cert.pem")).unwrap(),
-        ORIGINAL.leaf.as_bytes()
+    assert!(
+        log.contains("保存済みの証明書の読み取りに失敗しました"),
+        "{log}"
     );
+    assert_eq!(fs::read_link(chain).unwrap(), target);
+    assert_eq!(fs::read(target).unwrap(), ORIGINAL.chain.as_bytes());
+    assert!(!saved.join("backup").exists());
 }
 
 #[test]
@@ -669,6 +779,96 @@ fn custom_names_survive_renewal_and_old_backup_recovery_after_a_rename() {
 }
 
 #[test]
+fn reverting_the_key_name_repairs_the_generation_without_replacing_the_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let saved = root.join("certificates");
+    assert_export(root, ORIGINAL);
+
+    let custom = config_with_names(root, "privkey = 'server.key'");
+    for generation in [ORIGINAL, RENEWED] {
+        let (output, _) = run_mock_command(
+            command_with_config(root, &custom),
+            &[Reply::Issued(generation), Reply::Export(generation)],
+        );
+        assert!(output.status.success(), "{output:?}");
+    }
+    let backup = saved.join("backup");
+    let original_key = Zeroizing::new(fs::read(backup.join("server.key")).unwrap());
+    let renewed_key = Zeroizing::new(fs::read(saved.join("server.key")).unwrap());
+    assert!(*original_key != *renewed_key);
+    assert!(fs::read(saved.join("privkey.pem")).unwrap() == *original_key);
+
+    assert_export(root, RENEWED);
+    assert!(fs::read(saved.join("server.key")).unwrap() == *renewed_key);
+    assert!(fs::read(backup.join("server.key")).unwrap() == *original_key);
+    assert_eq!(
+        fs::read(backup.join("cert.pem")).unwrap(),
+        ORIGINAL.leaf.as_bytes()
+    );
+
+    let (output, _) = run_mock(root, &[Reply::Issued(RENEWED)]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("証明書に変更はありません"));
+}
+
+#[test]
+fn swapping_chain_names_rewrites_both_files_even_when_the_serial_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let saved = root.join("certificates");
+    assert_export(root, ORIGINAL);
+    let config = config_with_names(root, "chain = 'fullchain.pem'\nfullchain = 'chain.pem'");
+    let (output, _) = run_mock_command(
+        command_with_config(root, &config),
+        &[Reply::Issued(ORIGINAL), Reply::Export(ORIGINAL)],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read(saved.join("fullchain.pem")).unwrap(),
+        ORIGINAL.chain.as_bytes()
+    );
+    assert_eq!(
+        fs::read(saved.join("chain.pem")).unwrap(),
+        [ORIGINAL.leaf.as_bytes(), ORIGINAL.chain.as_bytes()].concat()
+    );
+    assert!(!saved.join("backup").exists());
+}
+
+#[test]
+fn unchanged_run_removes_only_abandoned_staging_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert_export(root, ORIGINAL);
+    let saved = root.join("certificates");
+    let before = snapshot_saved_files(&saved);
+    let staged = saved.join(".certpull-aB0123456789CdEf");
+    fs::copy(saved.join("privkey.pem"), &staged).unwrap();
+    let unrelated = saved.join(".certpull-not-a-temp-file");
+    fs::write(&unrelated, b"keep").unwrap();
+    let directory = saved.join(".certpull-0123456789abcdef");
+    fs::create_dir(&directory).unwrap();
+    let nested = directory.join(".certpull-aB0123456789CdEf");
+    fs::write(&nested, b"keep").unwrap();
+    #[cfg(unix)]
+    let link = {
+        let link = saved.join(".certpull-Z123456789abcdef");
+        std::os::unix::fs::symlink(&unrelated, &link).unwrap();
+        link
+    };
+
+    let (output, _) = run_mock(root, &[Reply::Issued(ORIGINAL)]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("証明書に変更はありません"));
+    assert!(!staged.exists());
+    assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
+    assert_eq!(fs::read(&nested).unwrap(), b"keep");
+    #[cfg(unix)]
+    assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+    assert_saved_files_unchanged(&saved, before);
+}
+
+#[test]
 fn interruption_marker_retries_even_when_the_configured_files_and_serial_match() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -676,9 +876,12 @@ fn interruption_marker_retries_even_when_the_configured_files_and_serial_match()
     let saved = root.join("certificates");
     let marker = saved.join(".certpull-save-in-progress");
     fs::write(&marker, []).unwrap();
+    let staged = saved.join(".certpull-aB0123456789CdEf");
+    fs::copy(saved.join("privkey.pem"), &staged).unwrap();
     fs::write(saved.join("chain.pem"), b"incomplete").unwrap();
     assert_export(root, ORIGINAL);
     assert!(!marker.exists());
+    assert!(!staged.exists());
     assert!(!saved.join("backup").exists());
 }
 
@@ -691,6 +894,134 @@ fn non_issued_certificate_warns_and_exits_nonzero_without_writing() {
     assert!(log.contains("WARN"));
     assert!(log.contains("証明書は発行済みではありません"));
     assert!(!directory.path().join("certificates").exists());
+}
+
+#[test]
+fn invalid_configuration_is_reported_before_accessing_acm_or_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("custom.toml");
+    let base = include_str!("../../../examples/certpull.toml");
+    for (config, expected) in [
+        (
+            format!("{base}\n[web_servr]\nkind = 'synthetic-value'"),
+            "web_servr",
+        ),
+        (
+            format!(
+                "{base}\n[web_server]\nkind = 'nginx'\nservice = 'nginx'\nbinary = 'C:\\nginx.exe'\nservce = 'synthetic-value'"
+            ),
+            "web_server.servce",
+        ),
+        (
+            format!("{base}\n[file_names]\nprivate_key = 'synthetic-value'"),
+            "file_names.private_key",
+        ),
+        (
+            format!("{base}\nweb_server = 'synthetic-value'"),
+            "web_server には TOML テーブル",
+        ),
+        (
+            format!("{base}\n[web_server]\nservice = ['synthetic-value']"),
+            "web_server.service には文字列",
+        ),
+        (
+            "output_dir = ['synthetic-value']".into(),
+            "output_dir には文字列",
+        ),
+    ] {
+        fs::write(&path, config).unwrap();
+        let (output, _) = run_mock_command(command_with_config(root, &path), &[]);
+        assert!(!output.status.success());
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(log.contains(expected), "{log}");
+        assert!(!log.contains("synthetic-value"), "{log}");
+        assert!(!root.join("certificates").exists());
+    }
+
+    fs::write(&path, base).unwrap();
+    let mut command = command_with_config(root, &path);
+    command.env("CERTPULL_WEB_SERVER_KIND", "synthetic-value");
+    let (output, _) = run_mock_command(command, &[]);
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && log.contains("CERTPULL_WEB_SERVER_KIND"),
+        "{log}"
+    );
+    assert!(!log.contains("synthetic-value"), "{log}");
+    assert!(!root.join("certificates").exists());
+}
+
+#[test]
+fn config_must_be_utf8_and_read_from_the_exact_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let config = root.join("certpull.toml");
+    let base = include_str!("../../../examples/certpull.toml");
+    fs::write(&config, base).unwrap();
+    let extensionless = root.join("certpull");
+    let config_directory = root.join("directory.toml");
+    fs::create_dir(&config_directory).unwrap();
+    let log_file = root.join("run.log");
+    for path in [&extensionless, &config_directory] {
+        let reason = fs::read(path).unwrap_err().to_string();
+        let mut cmd = command_with_config(root, path);
+        cmd.arg("--log").arg(&log_file);
+        let (output, _) = run_mock_command(cmd, &[]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains("設定ファイルを読み込めません"), "{stderr}");
+        assert!(
+            stderr.contains(&format!("{:?}", path.as_os_str())) && stderr.contains(&reason),
+            "{stderr}"
+        );
+        assert!(!log_file.exists());
+    }
+
+    let bytes = b"region = 'ap-northeast-1'\ncertificate_arn = 'test'\noutput_dir = '\x8f\xd8\x96\xbe\x8f\x91'\n";
+    fs::write(&config, bytes).unwrap();
+    let (output, _) = run_mock_command(command_with_config(root, &config), &[]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("UTF-8"));
+    assert!(!root.join("certificates").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn rejects_invalid_server_accounts_before_acm_or_log_creation() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let config = root.join("certpull.toml");
+    let log_file = root.join("run.log");
+    let base = include_str!("../../../examples/certpull.toml");
+    for (account, expected) in [
+        (r"BUILTIN\Users", "グループではなく実行アカウント"),
+        ("certpull-no-such-account-946f0c81", "1332"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        fs::write(&config, format!("{base}\nserver_account = '{account}'\n")).unwrap();
+        let output = command_with_config(root, &config)
+            .env("AWS_ENDPOINT_URL", &endpoint)
+            .env("AWS_ENDPOINT_URL_ACM", &endpoint)
+            .arg("--log")
+            .arg(&log_file)
+            .output()
+            .unwrap();
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("server_account") && stderr.contains(expected),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(account), "{stderr}");
+        assert!(!log_file.exists());
+        assert!(!root.join("certificates").exists());
+    }
 }
 
 #[test]
@@ -812,6 +1143,52 @@ fn logging_filters_info_but_keeps_errors_and_uses_the_environment_level() {
             .unwrap()
             .contains("証明書に変更はありません")
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn non_unicode_filename_environment_values_are_ignored_but_other_values_are_reported() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let invalid = std::ffi::OsStr::from_bytes(b"synthetic-value-\xff");
+    let (output, _) = run_mock_with(directory.path(), &[Reply::Pending], |cmd| {
+        cmd.env("certpull_file_names_privkey", invalid)
+            .env("CERTPULL_FILE_NAMES__CERT", invalid);
+    });
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(log.contains("PendingValidation"), "{log}");
+
+    let (output, _) = run_mock_with(directory.path(), &[], |cmd| {
+        cmd.env("CERTPULL_REGION", invalid);
+    });
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(log.contains("CERTPULL_REGION"), "{log}");
+    assert!(!log.contains("synthetic-value"), "{log}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn log_file_write_failure_reports_only_the_sink_error_on_stderr() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let (output, _) = run_mock_with(
+        root,
+        &[Reply::Issued(ORIGINAL), Reply::Export(ORIGINAL)],
+        |cmd| {
+            cmd.args(["--log", "/dev/full"]);
+        },
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_files(&root.join("certificates"), ORIGINAL);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("ログファイルへの書き込みに失敗しました") && stderr.contains("/dev/full"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("証明書一式を保存しました"), "{stderr}");
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use std::{
-    ffi::{OsStr, c_void},
+    ffi::OsStr,
     fs::{self, File, Metadata, OpenOptions},
     io,
     os::windows::{
@@ -17,7 +17,7 @@ use windows::{
     Win32::{
         Foundation::{
             ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_SHARING_VIOLATION, GENERIC_WRITE,
-            HANDLE, HLOCAL, LocalFree,
+            HANDLE, HLOCAL, LocalFree, WIN32_ERROR,
         },
         Security::{
             Authorization::{
@@ -38,12 +38,19 @@ use windows::{
     core::{Error, PCWSTR, PWSTR},
 };
 
-struct LocalMemory(*mut c_void);
+struct LocalMemory(HLOCAL);
+
+impl LocalMemory {
+    fn descriptor(&self) -> PSECURITY_DESCRIPTOR {
+        let HLOCAL(pointer) = self.0;
+        PSECURITY_DESCRIPTOR(pointer)
+    }
+}
 
 impl Drop for LocalMemory {
     fn drop(&mut self) {
         // SAFETY: 所有するポインターは LocalAlloc 系の API から返され、一度だけ解放する。
-        unsafe { LocalFree(Some(HLOCAL(self.0))) };
+        unsafe { LocalFree(Some(self.0)) };
     }
 }
 
@@ -51,7 +58,7 @@ struct KeyAcl(LocalMemory);
 
 impl KeyAcl {
     fn descriptor(&self) -> PSECURITY_DESCRIPTOR {
-        PSECURITY_DESCRIPTOR((self.0).0)
+        self.0.descriptor()
     }
 
     fn new(owner: &str, server: Option<&str>) -> io::Result<Self> {
@@ -71,7 +78,7 @@ impl KeyAcl {
             )
         }
         .map_err(win_error)?;
-        Ok(Self(LocalMemory(descriptor.0)))
+        Ok(Self(LocalMemory(HLOCAL(descriptor.0))))
     }
 
     fn open(&self, path: &Path) -> io::Result<File> {
@@ -101,11 +108,10 @@ impl KeyAcl {
 
 pub(super) fn private_file(
     directory: &Path,
-    server_account: Option<&str>,
+    server_sid: Option<&str>,
 ) -> io::Result<NamedTempFile> {
     let owner = process_sid()?;
-    let server = server_account.map(account_sid).transpose()?;
-    let acl = KeyAcl::new(&owner, server.as_deref())?;
+    let acl = KeyAcl::new(&owner, server_sid)?;
     let file = super::staging().make_in(directory, |path| acl.open(path))?;
     // ACL をサポートしない保存先では、データを書き込まずに失敗させる。
     if file_dacl(file.as_file())? != dacl_sddl(acl.descriptor())? {
@@ -141,7 +147,7 @@ fn process_sid() -> io::Result<String> {
     sid_string(unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid })
 }
 
-fn account_sid(account: &str) -> io::Result<String> {
+pub(super) fn account_sid(account: &str) -> io::Result<String> {
     let account = wide(OsStr::new(account))?;
     let account = PCWSTR(account.as_ptr());
     let mut sid_size = 0;
@@ -222,8 +228,8 @@ fn file_dacl(file: &File) -> io::Result<String> {
     }
     .ok()
     .map_err(win_error)?;
-    let descriptor = LocalMemory(descriptor.0);
-    dacl_sddl(PSECURITY_DESCRIPTOR(descriptor.0))
+    let descriptor = LocalMemory(HLOCAL(descriptor.0));
+    dacl_sddl(descriptor.descriptor())
 }
 
 fn dacl_sddl(descriptor: PSECURITY_DESCRIPTOR) -> io::Result<String> {
@@ -243,7 +249,7 @@ fn dacl_sddl(descriptor: PSECURITY_DESCRIPTOR) -> io::Result<String> {
 }
 
 fn local_string(text: PWSTR) -> io::Result<String> {
-    let _allocation = LocalMemory(text.0.cast());
+    let _allocation = LocalMemory(HLOCAL(text.0.cast()));
     // SAFETY: ポインターは変換 API が返した NUL 終端文字列で、読み取り後に解放する。
     unsafe { text.to_string() }.map_err(io::Error::other)
 }
@@ -261,11 +267,9 @@ fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
 }
 
 fn win_error(error: Error) -> io::Error {
-    let code = error.code().0 as u32;
-    if code >> 16 == 0x8007 {
-        io::Error::from_raw_os_error((code & 0xffff) as i32)
-    } else {
-        io::Error::other(error)
+    match WIN32_ERROR::from_error(&error) {
+        Some(code) => io::Error::from_raw_os_error(code.0 as i32),
+        None => io::Error::other(error),
     }
 }
 
@@ -289,23 +293,46 @@ pub(super) fn remove_backup_dir(path: &Path) -> io::Result<()> {
     retry_directory_operation(|| fs::remove_dir_all(path), thread::sleep)
 }
 
+pub(super) fn remove_file(path: &Path) -> io::Result<()> {
+    remove_file_with_retry(path, thread::sleep)
+}
+
+fn remove_file_with_retry(path: &Path, wait: impl FnMut(Duration)) -> io::Result<()> {
+    retry_fs_operation(
+        || fs::remove_file(path),
+        |error| retryable(error, path),
+        wait,
+    )
+}
+
 const SHARING_RETRIES: usize = 4;
 const RETRY_DELAY: Duration = Duration::from_millis(50);
 
 fn retry_directory_operation(
+    operation: impl FnMut() -> io::Result<()>,
+    wait: impl FnMut(Duration),
+) -> io::Result<()> {
+    retry_fs_operation(
+        operation,
+        |error| {
+            // 子ファイルの共有ロックもディレクトリ操作では ACCESS_DENIED になり得る。
+            matches!(error.raw_os_error(), Some(code)
+                if code == ERROR_SHARING_VIOLATION.0 as i32
+                    || code == ERROR_ACCESS_DENIED.0 as i32)
+        },
+        wait,
+    )
+}
+
+fn retry_fs_operation(
     mut operation: impl FnMut() -> io::Result<()>,
+    should_retry: impl Fn(&io::Error) -> bool,
     mut wait: impl FnMut(Duration),
 ) -> io::Result<()> {
     let mut retries = SHARING_RETRIES;
     loop {
         match operation() {
-            Err(error)
-                if retries > 0
-                    && matches!(error.raw_os_error(), Some(code)
-                        if code == ERROR_SHARING_VIOLATION.0 as i32
-                            || code == ERROR_ACCESS_DENIED.0 as i32) =>
-            {
-                // 子ファイルの共有ロックもディレクトリ操作では ACCESS_DENIED になり得る。
+            Err(error) if retries > 0 && should_retry(&error) => {
                 retries -= 1;
                 wait(RETRY_DELAY);
             }
@@ -366,6 +393,19 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn win_error_preserves_os_codes_and_other_hresult_sources() {
+        let denied = win_error(ERROR_ACCESS_DENIED.into());
+        assert_eq!(denied.raw_os_error(), Some(5));
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+
+        let hresult = windows::core::HRESULT(0x8000_4005_u32 as i32);
+        let other = win_error(Error::from_hresult(hresult));
+        assert_eq!(other.raw_os_error(), None);
+        let source = other.get_ref().unwrap().downcast_ref::<Error>().unwrap();
+        assert_eq!(source.code(), hresult);
+    }
+
+    #[test]
     fn directory_operations_retry_only_sharing_or_access_denied_and_are_bounded() {
         for (code, expected_waits) in [
             (ERROR_SHARING_VIOLATION, 4),
@@ -383,6 +423,39 @@ mod tests {
             assert_eq!(result.unwrap_err().raw_os_error(), Some(code.0 as i32));
             assert_eq!(waits, expected_waits);
         }
+    }
+
+    #[test]
+    fn removes_file_after_sharing_lock_is_released_and_bounds_retries() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("locked");
+        fs::write(&path, []).unwrap();
+        let mut lock = Some(
+            OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ.0)
+                .open(&path)
+                .unwrap(),
+        );
+        let mut waits = 0;
+        let error = remove_file_with_retry(&path, |delay| {
+            assert_eq!(delay, RETRY_DELAY);
+            waits += 1;
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION.0 as i32));
+        assert_eq!(waits, SHARING_RETRIES);
+        assert!(path.is_file());
+
+        remove_file_with_retry(&path, |_| {
+            assert!(lock.take().is_some());
+        })
+        .unwrap();
+        assert!(lock.is_none());
+        assert!(!path.exists());
+        let error = remove_file_with_retry(&path, |_| panic!("absent files must not be retried"))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]
@@ -448,10 +521,11 @@ mod tests {
             if owner == server_sid { 1 } else { 2 }
         );
         assert!(expected.starts_with("D:P"));
-        let key = private_file(directory.path(), Some(server)).unwrap();
+        let key = private_file(directory.path(), Some(&server_sid)).unwrap();
         assert_eq!(file_dacl(key.as_file()).unwrap(), expected);
 
-        let store = super::super::FileStore::new(directory.path().into(), Some(server.into()));
+        let store = super::super::FileStore::new(directory.path().into())
+            .with_server_account(Some(server.into()));
         store
             .write_all(super::super::tests::sample())
             .await
@@ -494,11 +568,10 @@ mod tests {
 
     async fn check_backup_key_dacl(key_name: &str, names: certpull_core::FileNames) {
         let directory = tempfile::tempdir().unwrap();
-        let store = super::super::FileStore::new(
-            directory.path().into(),
-            Some("NT AUTHORITY\\LOCAL SERVICE".into()),
-        )
-        .with_file_names(names);
+        let store = super::super::FileStore::new(directory.path().into())
+            .with_validated_server_account(Some("NT AUTHORITY\\LOCAL SERVICE"))
+            .unwrap()
+            .with_file_names(names);
         store
             .write_all(super::super::tests::sample())
             .await

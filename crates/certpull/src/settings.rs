@@ -1,9 +1,12 @@
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Result, anyhow, bail};
 use certpull_core::{FileKind, FileNames, RestartAction};
-use config::{Config, ConfigError, Environment, File, FileFormat, ValueKind};
-use serde::Deserialize;
+use config::{File, FileFormat, Map, Source, Value, ValueKind};
 use tracing::level_filters::LevelFilter;
 
 pub(crate) struct Settings {
@@ -16,18 +19,6 @@ pub(crate) struct Settings {
     pub(crate) log_level: LevelFilter,
     #[cfg(windows)]
     pub(crate) server_account: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct RawSettings {
-    region: Option<String>,
-    certificate_arn: Option<String>,
-    output_dir: Option<String>,
-    web_server: Option<RawWebServer>,
-    log_file: Option<String>,
-    log_level: Option<String>,
-    #[cfg(windows)]
-    server_account: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +35,6 @@ pub(crate) struct WebServerSettings {
     pub(crate) binary: PathBuf,
 }
 
-#[derive(Deserialize)]
 struct RawWebServer {
     kind: Option<String>,
     service: Option<String>,
@@ -154,92 +144,176 @@ impl RawWebServer {
     }
 }
 
-fn environment() -> Environment {
-    Environment::with_prefix("CERTPULL")
-        .prefix_separator("_")
-        .separator("__")
+fn collect_environment(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Table> {
+    let mut env = Table::new();
+    for (name, value) in vars {
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let lower = name.to_lowercase();
+        let Some(key) = lower.strip_prefix("certpull_") else {
+            continue;
+        };
+        let key = key.replace("__", ".");
+        if key == "file_names" || key.starts_with("file_names.") || key.starts_with("file_names_") {
+            continue;
+        }
+        let value = value
+            .into_string()
+            .map_err(|_| anyhow!("環境変数は Unicode で指定してください: {name:?}"))?;
+        env.insert(key, Value::new(None, value));
+    }
+    Ok(env)
 }
 
 pub(crate) fn load(path: &Path) -> Result<Settings> {
-    load_with_environment(path, environment())
+    load_with_environment(path, std::env::vars_os())
 }
 
-fn load_with_environment(path: &Path, env: Environment) -> Result<Settings> {
-    let file = Config::builder()
-        .add_source(File::from(path).format(FileFormat::Toml))
-        .build()
+fn load_with_environment(
+    path: &Path,
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<Settings> {
+    let bytes = fs::read(path).map_err(|error| {
+        anyhow!(
+            "設定ファイルを読み込めません: {:?}: {error}",
+            path.as_os_str()
+        )
+    })?;
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let toml = std::str::from_utf8(bytes)
+        .map_err(|_| anyhow!("設定ファイルを読み込めません。UTF-8 で保存してください"))?;
+    let mut file = File::from_str(toml, FileFormat::Toml)
+        .collect()
         // TOML のパーサーは設定値を含むソース行をエラーに保持することがある。
-        .map_err(|_| {
-            anyhow!("設定ファイルを読み込めません。ファイルのパスと TOML の構文を確認してください")
-        })?;
-    let file_names = load_file_names(&file)?;
-    let raw: RawSettings = Config::builder()
-        .add_source(file)
-        .add_source(env)
-        .build()
-        .map_err(|_| anyhow!("設定を読み込めません"))?
-        .try_deserialize()
-        .map_err(|error| match error {
-            ConfigError::Type { key, .. } | ConfigError::At { key, .. }
-                if key.as_deref() == Some("log_level") =>
-            {
-                anyhow!(LOG_LEVEL_ERROR)
-            }
-            _ => anyhow!("設定項目には文字列を指定してください"),
-        })?;
-    match (
-        trimmed(&raw.region),
-        trimmed(&raw.certificate_arn),
-        trimmed(&raw.output_dir),
-    ) {
-        (Some(region), Some(certificate_arn), Some(output_dir)) => Ok(Settings {
-            region: region.into(),
-            certificate_arn: certificate_arn.into(),
-            output_dir: PathBuf::from(output_dir),
-            file_names,
-            web_server: raw.web_server.map(RawWebServer::validate).transpose()?,
-            log_file: trimmed(&raw.log_file).map(PathBuf::from),
-            log_level: log_level(raw.log_level.as_deref())?,
-            #[cfg(windows)]
-            server_account: trimmed(&raw.server_account).map(str::to_owned),
-        }),
-        (region, certificate_arn, output_dir) => {
-            let missing: Vec<_> = [
-                ("region", region),
-                ("certificate_arn", certificate_arn),
-                ("output_dir", output_dir),
-            ]
-            .into_iter()
-            .filter_map(|(name, value)| value.is_none().then_some(name))
-            .collect();
-            bail!("必須の設定項目がありません: {}", missing.join(", "))
-        }
+        .map_err(|_| anyhow!("設定ファイルを読み込めません。TOML の構文を確認してください"))?;
+    let mut env = collect_environment(vars)?;
+    let mut take = |key| {
+        let value = file.remove(key);
+        setting_string(env.remove(key).or(value), key)
+    };
+    let region = take("region")?;
+    let certificate_arn = take("certificate_arn")?;
+    let output_dir = take("output_dir")?;
+    let log_file = take("log_file")?;
+    let level = take("log_level").map_err(|_| anyhow!(LOG_LEVEL_ERROR))?;
+    #[cfg(windows)]
+    let server_account = take("server_account")?;
+    #[cfg(not(windows))]
+    {
+        file.remove("server_account");
+        env.remove("server_account");
+    }
+    let (region, certificate_arn, output_dir) = (
+        trimmed(&region),
+        trimmed(&certificate_arn),
+        trimmed(&output_dir),
+    );
+    let (Some(region), Some(certificate_arn), Some(output_dir)) =
+        (region, certificate_arn, output_dir)
+    else {
+        let missing: Vec<_> = [
+            ("region", region),
+            ("certificate_arn", certificate_arn),
+            ("output_dir", output_dir),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.is_none().then_some(name))
+        .collect();
+        bail!("必須の設定項目がありません: {}", missing.join(", "));
+    };
+    let web_server = load_web_server(&mut file, &mut env)?;
+    let file_names = load_file_names(&mut file)?;
+    reject_unknown_keys(&file, "")?;
+    if let Some(key) = env.keys().min() {
+        let name = format!("CERTPULL_{}", key.replace('.', "__").to_uppercase());
+        bail!("未知の環境変数です: {name:?}");
+    }
+    Ok(Settings {
+        region: region.into(),
+        certificate_arn: certificate_arn.into(),
+        output_dir: PathBuf::from(output_dir),
+        file_names,
+        web_server,
+        log_file: trimmed(&log_file).map(PathBuf::from),
+        log_level: log_level(level.as_deref())?,
+        #[cfg(windows)]
+        server_account: trimmed(&server_account).map(str::to_owned),
+    })
+}
+
+type Table = Map<String, Value>;
+
+fn setting_string(value: Option<Value>, name: &str) -> Result<Option<String>> {
+    match value.map(|value| value.kind) {
+        Some(ValueKind::String(value)) => Ok(Some(value)),
+        None => Ok(None),
+        _ => bail!("{name} には文字列を指定してください"),
     }
 }
 
-fn load_file_names(config: &Config) -> Result<FileNames> {
-    let mut table = match config.get_table("file_names") {
-        Ok(table) => table,
-        Err(ConfigError::NotFound(_)) => return Ok(FileNames::default()),
-        Err(_) => bail!("file_names には TOML テーブルを指定してください"),
+fn setting_table(file: &mut Table, name: &str) -> Result<Option<Table>> {
+    match file.remove(name).map(|value| value.kind) {
+        Some(ValueKind::Table(table)) => Ok(Some(table)),
+        None => Ok(None),
+        _ => bail!("{name} には TOML テーブルを指定してください"),
+    }
+}
+
+fn reject_unknown_keys(table: &Table, prefix: &str) -> Result<()> {
+    if let Some(key) = table.keys().min() {
+        let name = format!("{prefix}{key}");
+        bail!("未知の設定項目です: {name:?}");
+    }
+    Ok(())
+}
+
+fn load_web_server(file: &mut Table, env: &mut Table) -> Result<Option<WebServerSettings>> {
+    const PREFIX: &str = "web_server.";
+    if env.remove("web_server").is_some() {
+        bail!("web_server には TOML テーブルを指定してください");
+    }
+    let table = setting_table(file, "web_server")?;
+    let has_env = env.keys().any(|key| key.starts_with(PREFIX));
+    if table.is_none() && !has_env {
+        return Ok(None);
+    }
+    let mut table = table.unwrap_or_default();
+    let mut take = |key| {
+        let name = format!("{PREFIX}{key}");
+        let value = table.remove(key);
+        setting_string(env.remove(&name).or(value), &name)
+    };
+    let raw = RawWebServer {
+        kind: take("kind")?,
+        service: take("service")?,
+        action: take("action")?,
+        binary: take("binary")?,
+    };
+    let settings = raw.validate()?;
+    reject_unknown_keys(&table, PREFIX)?;
+    Ok(Some(settings))
+}
+
+fn load_file_names(file: &mut Table) -> Result<FileNames> {
+    let Some(mut table) = setting_table(file, "file_names")? else {
+        return Ok(FileNames::default());
     };
     let mut take = |kind: FileKind| {
         let setting = kind.setting();
         let key = setting
             .strip_prefix("file_names.")
             .ok_or_else(|| anyhow!("出力ファイル名の設定項目が不正です: {setting}"))?;
-        match table.remove(key).map(|value| value.kind) {
-            Some(ValueKind::String(value)) => Ok(Some(value)),
-            None => Ok(None),
-            _ => Err(anyhow!("{setting} には文字列を指定してください")),
-        }
+        setting_string(table.remove(key), setting)
     };
-    Ok(FileNames::new(
+    let names = FileNames::new(
         take(FileKind::Certificate)?,
         take(FileKind::Chain)?,
         take(FileKind::Fullchain)?,
         take(FileKind::PrivateKey)?,
-    )?)
+    )?;
+    reject_unknown_keys(&table, "file_names.")?;
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -250,11 +324,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("certpull.toml");
         std::fs::write(&path, toml).unwrap();
-        let vars = vars
-            .iter()
-            .map(|&(key, val)| (key.into(), val.into()))
-            .collect();
-        load_with_environment(&path, environment().source(Some(vars)))
+        load_with_environment(
+            &path,
+            vars.iter().map(|&(key, val)| (key.into(), val.into())),
+        )
     }
 
     #[test]
@@ -280,7 +353,7 @@ mod tests {
     #[test]
     fn rejects_non_table_file_names_and_non_string_entries() {
         for value in ["'not-a-table'", "42", "[]"] {
-            let error = from_toml(&format!("file_names = {value}"), &[])
+            let error = from_toml(&format!("{BASE}file_names = {value}"), &[])
                 .err()
                 .unwrap();
             assert_eq!(
@@ -290,7 +363,7 @@ mod tests {
         }
         for key in ["cert", "chain", "fullchain", "privkey"] {
             for value in ["42", "true", "[]"] {
-                let error = from_toml(&format!("[file_names]\n{key} = {value}"), &[])
+                let error = from_toml(&format!("{BASE}[file_names]\n{key} = {value}"), &[])
                     .err()
                     .unwrap();
                 assert_eq!(
@@ -355,7 +428,55 @@ mod tests {
         assert!(!format!("{error:?}").contains("synthetic-secret"));
     }
 
+    #[test]
+    fn reads_utf8_with_a_bom_from_an_extensionless_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("certpull");
+        fs::write(
+            &path,
+            "\u{feff}region = 'test'\ncertificate_arn = 'test'\noutput_dir = '証明書'",
+        )
+        .unwrap();
+        let settings = load_with_environment(&path, []).unwrap();
+        assert_eq!(settings.output_dir, Path::new("証明書"));
+    }
+
     const BASE: &str = "region = 'test-region'\ncertificate_arn = 'test-arn'\noutput_dir = 'out'\n";
+
+    #[test]
+    fn reports_missing_certificate_arn_before_unknown_keys() {
+        for (toml, vars) in [
+            (
+                "region = 'test'\noutput_dir = 'out'\ncertificate_arm = 'typo'",
+                &[][..],
+            ),
+            (
+                "region = 'test'\noutput_dir = 'out'",
+                &[("CERTPULL_CERTIFICATE_ARM", "typo")][..],
+            ),
+        ] {
+            let error = from_toml(toml, vars).err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                "必須の設定項目がありません: certificate_arn"
+            );
+        }
+    }
+
+    #[test]
+    fn reports_missing_service_before_unknown_web_server_keys() {
+        let base = format!("{BASE}[web_server]\nkind = 'nginx'\nbinary = 'C:\\nginx.exe'\n");
+        for (toml, vars) in [
+            (format!("{base}servce = 'typo'"), &[][..]),
+            (base, &[("CERTPULL_WEB_SERVER__SERVCE", "typo")][..]),
+        ] {
+            let error = from_toml(&toml, vars).err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                "必須の設定項目がありません: web_server.service"
+            );
+        }
+    }
 
     #[test]
     fn loads_log_settings_and_applies_environment_overrides() {

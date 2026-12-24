@@ -2,7 +2,7 @@ mod logging;
 mod restart;
 mod settings;
 
-use std::{ffi::OsString, path::PathBuf, process::ExitCode};
+use std::{ffi::OsString, io::Write, path::PathBuf, process::ExitCode};
 
 use anyhow::{Result, anyhow, bail};
 use certpull::{acm::AcmSource, store::FileStore};
@@ -34,11 +34,22 @@ fn main() -> ExitCode {
         Ok(Command::Run(args)) => args,
         Err(error) => return report_startup_failure(timer, &error),
     };
-    let mut settings = match settings::load(&args.config) {
+    let settings = match settings::load(&args.config) {
         Ok(settings) => settings,
         Err(error) => return report_startup_failure(timer, &error),
     };
-    let log = args.log.or_else(|| settings.log_file.take());
+    let store = FileStore::new(settings.output_dir).with_file_names(settings.file_names);
+    #[cfg(windows)]
+    let store = match store.with_validated_server_account(settings.server_account.as_deref()) {
+        Ok(store) => store,
+        Err(error) => {
+            return report_startup_failure(
+                timer,
+                &anyhow!("server_account を確認できません: {error}"),
+            );
+        }
+    };
+    let log = args.log.or(settings.log_file);
     let writer = match log.as_deref() {
         Some(path) => logging::open_log_file(path).and_then(logging::LogWriter::start),
         None => logging::LogWriter::start(std::io::stderr()),
@@ -52,7 +63,12 @@ fn main() -> ExitCode {
         let _ = writer.finish();
         return report_startup_failure(timer, &anyhow!("ログを初期化できませんでした"));
     }
-    let code = match start(settings) {
+    let code = match start(
+        settings.region,
+        settings.certificate_arn,
+        store,
+        Restarter(settings.web_server),
+    ) {
         Ok(Outcome::Unchanged) => {
             tracing::info!("証明書に変更はありません");
             ExitCode::SUCCESS
@@ -63,7 +79,14 @@ fn main() -> ExitCode {
         }
         Err(error) => report_failure(&error),
     };
-    if writer.finish().is_err() && log.is_some() {
+    if let Err(error) = writer.finish()
+        && let Some(path) = log
+    {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "ログファイルへの書き込みに失敗しました: {:?}: {error}",
+            path.as_os_str()
+        );
         return ExitCode::FAILURE;
     }
     code
@@ -108,12 +131,15 @@ fn report_startup_failure(timer: logging::LogTimer, error: &anyhow::Error) -> Ex
     })
 }
 
-fn start(settings: settings::Settings) -> Result<Outcome> {
+fn start(region: String, arn: String, store: FileStore, restarter: Restarter) -> Result<Outcome> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| anyhow!("非同期ランタイムを起動できませんでした"))?;
-    let outcome = runtime.block_on(execute(settings));
+    let outcome = runtime.block_on(async {
+        let source = AcmSource::load(region, arn).await;
+        run(&source, &store, &restarter).await
+    });
     #[cfg(windows)]
     if matches!(
         &outcome,
@@ -126,16 +152,6 @@ fn start(settings: settings::Settings) -> Result<Outcome> {
         runtime.shutdown_background();
     }
     Ok(outcome?)
-}
-
-async fn execute(settings: settings::Settings) -> Result<Outcome, ExportError> {
-    let source = AcmSource::load(settings.region, settings.certificate_arn).await;
-    #[cfg(unix)]
-    let store = FileStore::new(settings.output_dir);
-    #[cfg(windows)]
-    let store = FileStore::new(settings.output_dir, settings.server_account);
-    let store = store.with_file_names(settings.file_names);
-    run(&source, &store, &Restarter(settings.web_server)).await
 }
 
 fn report_failure(error: &anyhow::Error) -> ExitCode {
