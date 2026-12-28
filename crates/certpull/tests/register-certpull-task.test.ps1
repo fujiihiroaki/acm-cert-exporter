@@ -35,6 +35,25 @@ function Register-ScheduledTask {
     throw 'WhatIf must not register a task.'
 }
 
+foreach ($parameter in 'Exe', 'Config') {
+    foreach ($path in '.\examples\certpull.toml', 'C:certpull.toml', '\certpull.toml', '\\server',
+        '\\?\C:\ProgramData\certpull\certpull.toml', '\\.\C:\ProgramData\certpull\certpull.toml') {
+        $arguments = @{ $parameter = $path }
+        $rejected = $false
+        try {
+            & $register @arguments -WhatIf
+        } catch {
+            if ($_.Exception.Message -ne "-$parameter must be an absolute Windows path.") { throw }
+            $rejected = $true
+        }
+        if (-not $rejected) { throw "Expected -$parameter to reject '$path'." }
+    }
+}
+if ($triggers.Count -ne 0 -or $runLevels.Count -ne 0 -or $taskSettings.Count -ne 0) {
+    throw 'Path validation must occur before preparing the scheduled task.'
+}
+Write-Output 'Relative, drive-relative, root-relative, incomplete UNC and device paths rejected for Exe and Config.'
+
 & $register -WhatIf
 & $register -Elevated -WhatIf
 
@@ -63,7 +82,28 @@ foreach ($settings in $taskSettings) {
 }
 Write-Output 'Task settings verified: disabled at registration, starts and runs on battery power, daily at 03:00 local time.'
 
+& $register -Exe 'D:\Cert Utilities\certpull.exe' -Config 'D:/Cert Data/certpull.toml' -WhatIf
+& $register -Exe '\\server\share\certpull.exe' -Config '\\server\share\certpull.toml' -WhatIf
+Write-Output 'Custom drive and UNC paths accepted by WhatIf without checking file existence.'
+
 . (Join-Path $PSScriptRoot '../../../examples/windows/protect-certpull-directory.ps1')
+$acl = New-CertpullDirectoryAcl
+$sidType = [Security.Principal.SecurityIdentifier]
+if (-not $acl.AreAccessRulesProtected -or $acl.GetOwner($sidType).Value -ne 'S-1-5-32-544') {
+    throw 'Expected a protected ACL owned by Administrators.'
+}
+$rules = $acl.GetAccessRules($true, $true, $sidType)
+if (($rules.IdentityReference.Value | Sort-Object) -join ',' -ne 'S-1-5-18,S-1-5-32-544') {
+    throw 'Only SYSTEM and Administrators should have access by default.'
+}
+foreach ($rule in $rules) {
+    if ($rule.AccessControlType -ne 'Allow' -or $rule.FileSystemRights -ne 'FullControl' -or
+        $rule.InheritanceFlags -ne 'ContainerInherit, ObjectInherit' -or $rule.PropagationFlags -ne 'None') {
+        throw 'Expected full control inherited by all subdirectories and files.'
+    }
+}
+Write-Output 'Default deployment ACL restricted to SYSTEM and Administrators.'
+
 $directory = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid()))
 try {
     $rejected = $false

@@ -1,7 +1,7 @@
 use std::{
     ffi::OsStr,
     fs::{self, File, Metadata, OpenOptions},
-    io,
+    io::{self, Read, Write},
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
@@ -37,6 +37,7 @@ use windows::{
     },
     core::{Error, PCWSTR, PWSTR},
 };
+use zeroize::Zeroizing;
 
 struct LocalMemory(HLOCAL);
 
@@ -112,15 +113,80 @@ pub(super) fn private_file(
 ) -> io::Result<NamedTempFile> {
     let owner = process_sid()?;
     let acl = KeyAcl::new(&owner, server_sid)?;
+    create_private_file(directory, &acl, &dacl_sddl(acl.descriptor())?)
+}
+
+fn create_private_file(
+    directory: &Path,
+    acl: &KeyAcl,
+    expected_dacl: &str,
+) -> io::Result<NamedTempFile> {
     let file = super::staging().make_in(directory, |path| acl.open(path))?;
     // ACL をサポートしない保存先では、データを書き込まずに失敗させる。
-    if file_dacl(file.as_file())? != dacl_sddl(acl.descriptor())? {
+    if file_dacl(file.as_file())? != expected_dacl {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "秘密鍵用の ACL が適用されていません",
         ));
     }
     Ok(file)
+}
+
+pub(super) fn reconcile_key_acl(
+    staging_dir: &Path,
+    key: &Path,
+    server_sid: Option<&str>,
+) -> io::Result<bool> {
+    let mut input = open_key_for_acl_with_retry(key, thread::sleep)?;
+
+    let acl = KeyAcl::new(&process_sid()?, server_sid)?;
+    let expected_dacl = dacl_sddl(acl.descriptor())?;
+    if file_dacl(&input)? == expected_dacl {
+        return Ok(false);
+    }
+
+    let mut staged = create_private_file(staging_dir, &acl, &expected_dacl)?;
+    let mut bytes = Zeroizing::new([0; 8192]);
+    loop {
+        let count = input.read(&mut *bytes)?;
+        if count == 0 {
+            break;
+        }
+        staged.write_all(&bytes[..count])?;
+    }
+    staged.as_file().sync_all()?;
+    // Windows は削除共有付きでも、開いたままの置き換え先を拒否することがある。
+    drop(input);
+    persist(staged.into_temp_path(), key)?;
+    Ok(true)
+}
+
+pub(super) fn read_active_key(path: &Path) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut file = open_key_for_acl_with_retry(path, thread::sleep)?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn open_key_for_acl_with_retry(key: &Path, wait: impl FnMut(Duration)) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    let input = retry_fs_operation(
+        || options.open(key),
+        |error| error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32),
+        wait,
+    )?;
+    let entry = input.metadata()?;
+    if !entry.is_file() || is_link(&entry) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "秘密鍵はリパースポイントではない通常ファイルである必要があります",
+        ));
+    }
+    Ok(input)
 }
 
 fn process_sid() -> io::Result<String> {
@@ -324,11 +390,11 @@ fn retry_directory_operation(
     )
 }
 
-fn retry_fs_operation(
-    mut operation: impl FnMut() -> io::Result<()>,
+fn retry_fs_operation<T>(
+    mut operation: impl FnMut() -> io::Result<T>,
     should_retry: impl Fn(&io::Error) -> bool,
     mut wait: impl FnMut(Duration),
-) -> io::Result<()> {
+) -> io::Result<T> {
     let mut retries = SHARING_RETRIES;
     loop {
         match operation() {
@@ -533,6 +599,291 @@ mod tests {
             .unwrap();
         let persisted = File::open(directory.path().join("privkey.pem")).unwrap();
         assert_eq!(file_dacl(&persisted).unwrap(), expected);
+    }
+
+    #[test]
+    fn acl_reconciliation_skips_matching_keys_and_retries_after_a_sharing_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("key.pem");
+        let mut staged = private_file(directory.path(), None).unwrap();
+        let content = [b'x'; 8193];
+        staged.write_all(&content).unwrap();
+        persist(staged.into_temp_path(), &path).unwrap();
+
+        let owner = process_sid().unwrap();
+        let server = ["S-1-5-19", "S-1-5-20"]
+            .into_iter()
+            .find(|sid| *sid != owner)
+            .unwrap();
+        let expected = KeyAcl::new(&owner, Some(server)).unwrap();
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&path)
+            .unwrap();
+        let before = file_dacl(&lock).unwrap();
+        assert!(!reconcile_key_acl(directory.path(), &path, None).unwrap());
+        assert!(reconcile_key_acl(directory.path(), &path, Some(server)).is_err());
+        assert_eq!(file_dacl(&File::open(&path).unwrap()).unwrap(), before);
+        assert_eq!(fs::read(&path).unwrap(), content);
+        assert_eq!(directory.path().read_dir().unwrap().count(), 1);
+
+        drop(lock);
+        assert!(reconcile_key_acl(directory.path(), &path, Some(server)).unwrap());
+        assert_eq!(
+            file_dacl(&File::open(&path).unwrap()).unwrap(),
+            dacl_sddl(expected.descriptor()).unwrap()
+        );
+        assert_eq!(fs::read(&path).unwrap(), content);
+        assert!(!reconcile_key_acl(directory.path(), &path, Some(server)).unwrap());
+    }
+
+    #[tokio::test]
+    async fn matching_serial_reconciles_active_and_backup_keys_without_exporting() {
+        use certpull_core::{
+            CertStatus, CertificateInfo, CertificateSource, ExportError, ExportedCertificate,
+            FileNames, Outcome, Passphrase, ServiceRestarter, certificate_serial, run,
+        };
+
+        struct DescribeOnly(String);
+        impl CertificateSource for DescribeOnly {
+            async fn describe(&self) -> Result<CertificateInfo, ExportError> {
+                Ok(CertificateInfo {
+                    serial: self.0.clone(),
+                    status: CertStatus::Issued,
+                    exportable: true,
+                })
+            }
+
+            async fn export(&self, _: &Passphrase) -> Result<ExportedCertificate, ExportError> {
+                panic!("同一シリアルでは再エクスポートしてはならない");
+            }
+        }
+        impl ServiceRestarter for DescribeOnly {
+            async fn verify_config(&self) -> Result<(), ExportError> {
+                panic!("ACL の反映だけでは設定検証を行ってはならない");
+            }
+
+            async fn apply(&self) -> Result<(), ExportError> {
+                panic!("ACL の反映だけではサービスを操作してはならない");
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let store = super::super::FileStore::new(root.into());
+        let cert = super::super::tests::sample();
+        let source = DescribeOnly(certificate_serial(cert.certificate.as_bytes()).unwrap());
+        store.write_all(cert).await.unwrap();
+        store
+            .write_all(super::super::tests::sample())
+            .await
+            .unwrap();
+
+        let backup = root.join("backup");
+        let keys = [root.join("server.key"), backup.join("privkey.pem")];
+        fs::rename(root.join("privkey.pem"), &keys[0]).unwrap();
+        let names = FileNames::new(None, None, None, Some("server.key".into())).unwrap();
+        let original = keys
+            .each_ref()
+            .map(|key| Zeroizing::new(fs::read(key).unwrap()));
+
+        let owner = process_sid().unwrap();
+        let mut accounts = [
+            ("NT AUTHORITY\\LOCAL SERVICE", "S-1-5-19", "LS"),
+            ("NT AUTHORITY\\NETWORK SERVICE", "S-1-5-20", "NS"),
+            ("NT AUTHORITY\\SYSTEM", "S-1-5-18", "SY"),
+        ]
+        .into_iter()
+        .filter(|(_, sid, _)| *sid != owner);
+        let first = accounts.next().unwrap();
+        let second = accounts.next().unwrap();
+        let owner_only = dacl_sddl(KeyAcl::new(&owner, None).unwrap().descriptor()).unwrap();
+        for account in [Some(&first), Some(&second), None] {
+            let store = super::super::FileStore::new(root.into())
+                .with_file_names(names.clone())
+                .with_validated_server_account(account.map(|(name, _, _)| *name))
+                .unwrap();
+            assert_eq!(
+                run(&source, &store, &source).await.unwrap(),
+                Outcome::Unchanged
+            );
+            for (key, before) in keys.iter().zip(&original) {
+                let persisted = file_dacl(&File::open(key).unwrap()).unwrap();
+                if let Some((_, sid, alias)) = account {
+                    assert_eq!(persisted.matches("(A;").count(), 2);
+                    assert!(
+                        persisted.ends_with(&format!(";;;{sid})"))
+                            || persisted.ends_with(&format!(";;;{alias})")),
+                        "DACL に現在のアカウントの ACE がありません: {persisted}"
+                    );
+                } else {
+                    assert_eq!(persisted, owner_only);
+                }
+                assert!(persisted.starts_with("D:P"));
+                assert!(Zeroizing::new(fs::read(key).unwrap()).as_slice() == before.as_slice());
+            }
+            assert_eq!(backup.read_dir().unwrap().count(), 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_backup_does_not_prevent_removing_old_access_from_active_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let owner = process_sid().unwrap();
+        let account = if owner == "S-1-5-19" {
+            "NT AUTHORITY\\NETWORK SERVICE"
+        } else {
+            "NT AUTHORITY\\LOCAL SERVICE"
+        };
+        let old_store = super::super::FileStore::new(root.into())
+            .with_validated_server_account(Some(account))
+            .unwrap();
+        old_store
+            .write_all(super::super::tests::sample())
+            .await
+            .unwrap();
+        old_store
+            .write_all(super::super::tests::sample())
+            .await
+            .unwrap();
+
+        let active = root.join("privkey.pem");
+        let backup = root.join("backup");
+        let backup_key = backup.join("privkey.pem");
+        let owner_only = dacl_sddl(KeyAcl::new(&owner, None).unwrap().descriptor()).unwrap();
+        let read_acl = |path: &Path| file_dacl(&File::open(path).unwrap()).unwrap();
+        let old_acl = read_acl(&active);
+        assert_ne!(old_acl, owner_only);
+        assert_eq!(read_acl(&backup_key), old_acl);
+        let active_contents = Zeroizing::new(fs::read(&active).unwrap());
+        fs::write(backup.join("extra"), b"keep").unwrap();
+
+        let store = super::super::FileStore::new(root.into());
+        assert!(matches!(
+            store.current_serial().await,
+            Err(certpull_core::ExportError::Backup(_))
+        ));
+        assert_eq!(read_acl(&active), owner_only);
+        assert!(
+            Zeroizing::new(fs::read(&active).unwrap()).as_slice() == active_contents.as_slice()
+        );
+        assert_eq!(read_acl(&backup_key), old_acl);
+        assert_eq!(fs::read(backup.join("extra")).unwrap(), b"keep");
+    }
+
+    #[tokio::test]
+    async fn unchanged_check_recovers_custom_backup_and_updates_its_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let names =
+            certpull_core::FileNames::new(None, None, None, Some("old.key".into())).unwrap();
+        let store = super::super::FileStore::new(root.into()).with_file_names(names);
+        store
+            .write_all(super::super::tests::sample())
+            .await
+            .unwrap();
+        store
+            .write_all(super::super::tests::sample())
+            .await
+            .unwrap();
+        fs::rename(root.join("old.key"), root.join("privkey.pem")).unwrap();
+        let previous = root.join(".certpull-backup-previous");
+        fs::rename(root.join("backup"), &previous).unwrap();
+        let before = file_dacl(&File::open(previous.join("old.key")).unwrap()).unwrap();
+        let account = if process_sid().unwrap() == "S-1-5-19" {
+            "NT AUTHORITY\\NETWORK SERVICE"
+        } else {
+            "NT AUTHORITY\\LOCAL SERVICE"
+        };
+        let current = super::super::FileStore::new(root.into())
+            .with_validated_server_account(Some(account))
+            .unwrap();
+        assert!(current.current_serial().await.unwrap().is_some());
+        assert!(!previous.exists());
+        let restored = file_dacl(&File::open(root.join("backup/old.key")).unwrap()).unwrap();
+        assert_ne!(restored, before);
+        assert_eq!(
+            restored,
+            file_dacl(&File::open(root.join("privkey.pem")).unwrap()).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn backup_acl_is_revoked_before_cleanup_of_locked_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let owner = process_sid().unwrap();
+        let account = if owner == "S-1-5-19" {
+            "NT AUTHORITY\\NETWORK SERVICE"
+        } else {
+            "NT AUTHORITY\\LOCAL SERVICE"
+        };
+        let old = super::super::FileStore::new(root.into())
+            .with_validated_server_account(Some(account))
+            .unwrap();
+        let store = super::super::FileStore::new(root.into());
+        let key = root.join("backup/privkey.pem");
+        let expected = dacl_sddl(KeyAcl::new(&owner, None).unwrap().descriptor()).unwrap();
+        old.write_all(super::super::tests::sample()).await.unwrap();
+        old.write_all(super::super::tests::sample()).await.unwrap();
+        for name in [".certpull-backup-previous", ".certpull-backup-staging"] {
+            old.current_serial().await.unwrap();
+            assert_ne!(file_dacl(&File::open(&key).unwrap()).unwrap(), expected);
+            let stale = root.join(name);
+            fs::create_dir(&stale).unwrap();
+            let lock = File::options()
+                .create_new(true)
+                .write(true)
+                .share_mode(0)
+                .open(stale.join("locked"))
+                .unwrap();
+            assert!(matches!(
+                store.current_serial().await,
+                Err(certpull_core::ExportError::Backup(_))
+            ));
+            assert_eq!(file_dacl(&File::open(&key).unwrap()).unwrap(), expected);
+            drop(lock);
+            assert!(store.current_serial().await.unwrap().is_some());
+            assert!(!stale.exists());
+        }
+    }
+
+    #[test]
+    fn key_open_retries_only_sharing_violations_and_is_bounded() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = directory.path().join("privkey.pem");
+        fs::write(&key, b"test").unwrap();
+        let mut lock = Some(
+            OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&key)
+                .unwrap(),
+        );
+        let mut waits = 0;
+        let error = open_key_for_acl_with_retry(&key, |delay| {
+            assert_eq!(delay, RETRY_DELAY);
+            waits += 1;
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION.0 as i32));
+        assert_eq!(waits, SHARING_RETRIES);
+
+        let mut waits = 0;
+        open_key_for_acl_with_retry(&key, |_| {
+            waits += 1;
+            drop(lock.take());
+        })
+        .unwrap();
+        assert_eq!(waits, 1);
+
+        let error = open_key_for_acl_with_retry(&directory.path().join("missing.pem"), |_| {
+            panic!("absent keys must not be retried")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

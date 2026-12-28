@@ -10,7 +10,7 @@ use std::{fmt, io};
 pub use pem::certificate_serial;
 pub use secret::{Passphrase, SecretPem};
 pub use storage::{FileKind, FileNameError, FileNames, StorageOperations, save_certificate};
-pub use workflow::{CertificateSource, CertificateStore, ServiceRestarter, run};
+pub use workflow::{CertificateSource, CertificateStore, ServiceRestarter, run, same_serial};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CertStatus {

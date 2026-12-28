@@ -10,7 +10,6 @@ if (Get-Item -LiteralPath $root -Force -ErrorAction SilentlyContinue) {
 }
 
 # Apply the protected ACL at creation, not after creating an inherited directory.
-$acl = [Security.AccessControl.DirectorySecurity]::new()
-$acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)')
+$acl = New-CertpullDirectoryAcl
 $null = [IO.FileSystemAclExtensions]::CreateDirectory($acl, $root)
 Assert-CertpullPath $root -Directory

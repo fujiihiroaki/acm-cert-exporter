@@ -376,6 +376,152 @@ fn example_config_exports_skips_unchanged_and_replaces_all_four_files_on_renewal
     assert_layout(&backup, false);
 }
 
+#[cfg(windows)]
+#[test]
+fn changing_server_account_reports_acl_failure_and_retries_without_exporting() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let directory = tempfile::tempdir().unwrap();
+    let saved = directory.path().join("certificates");
+    let (output, _) = run_mock_with(
+        directory.path(),
+        &[Reply::Issued(ORIGINAL), Reply::Export(ORIGINAL)],
+        |cmd| {
+            cmd.env("CERTPULL_SERVER_ACCOUNT", "NT AUTHORITY\\LOCAL SERVICE");
+        },
+    );
+    assert_eq!(output.status.code(), Some(0));
+
+    let update = || {
+        run_mock_with(directory.path(), &[Reply::Issued(ORIGINAL)], |cmd| {
+            cmd.env("CERTPULL_SERVER_ACCOUNT", "NT AUTHORITY\\NETWORK SERVICE");
+        })
+        .0
+    };
+    let before = snapshot_saved_files(&saved);
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(saved.join("privkey.pem"))
+        .unwrap();
+    let failed = update();
+    assert_eq!(failed.status.code(), Some(1));
+    let log = std::str::from_utf8(&failed.stderr).unwrap();
+    assert!(log.contains("秘密鍵の権限の制限に失敗しました"), "{log}");
+    assert!(log.contains("key_role=\"active\""), "{log}");
+    assert!(log.contains("os_error_code="), "{log}");
+    assert!(!log.contains("証明書に変更はありません"), "{log}");
+    assert_saved_files_unchanged(&saved, before);
+    drop(lock);
+
+    let updated = update();
+    assert_eq!(updated.status.code(), Some(0));
+    let log = std::str::from_utf8(&updated.stderr).unwrap();
+    assert!(log.contains("現行の秘密鍵の ACL を更新しました"), "{log}");
+    assert_files(&saved, ORIGINAL);
+    assert_layout(&saved, false);
+
+    let before = snapshot_saved_files(&saved);
+    let unchanged = update();
+    assert_eq!(unchanged.status.code(), Some(0));
+    let log = std::str::from_utf8(&unchanged.stderr).unwrap();
+    assert!(!log.contains("ACL を更新しました"), "{log}");
+    assert_saved_files_unchanged(&saved, before);
+}
+
+#[test]
+#[cfg(windows)]
+fn matching_serial_reports_the_backup_key_and_os_code_when_its_acl_cannot_be_checked() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+    let directory = tempfile::tempdir().unwrap();
+    let backup = directory.path().join("certificates/backup");
+    assert_export(directory.path(), ORIGINAL);
+    assert_export(directory.path(), RENEWED);
+    let _lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(backup.join("privkey.pem"))
+        .unwrap();
+
+    let (output, _) = run_mock_with(directory.path(), &[Reply::Issued(RENEWED)], |cmd| {
+        cmd.env("CERTPULL_LOG_LEVEL", "error");
+    });
+    assert_eq!(output.status.code(), Some(1));
+    let log = std::str::from_utf8(&output.stderr).unwrap();
+    assert!(log.contains("key_role=\"backup\""), "{log}");
+    assert!(
+        log.contains(&format!("os_error_code={}", ERROR_SHARING_VIOLATION.0)),
+        "{log}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn renewal_after_rollback_warns_about_locked_backup_and_exports() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let saved = directory.path().join("certificates");
+    assert_export(directory.path(), ORIGINAL);
+    assert_export(directory.path(), RENEWED);
+    for name in PEM_FILES {
+        fs::copy(saved.join("backup").join(name), saved.join(name)).unwrap();
+    }
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(saved.join("backup/privkey.pem"))
+        .unwrap();
+    let (output, _) = run_mock(
+        directory.path(),
+        &[Reply::Issued(RENEWED), Reply::Export(RENEWED)],
+    );
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    assert!(
+        log.contains("WARN")
+            && log.contains("key_role=\"backup\"")
+            && log.contains("os_error_code=32"),
+        "{log}"
+    );
+    drop(lock);
+    assert_files(&saved, RENEWED);
+    assert_files(&saved.join("backup"), ORIGINAL);
+}
+
+#[cfg(windows)]
+#[test]
+fn exclusive_active_lock_still_reports_both_errors_at_error_level() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let saved = directory.path().join("certificates");
+    assert_export(directory.path(), ORIGINAL);
+    assert_export(directory.path(), RENEWED);
+    fs::write(saved.join("backup/extra"), b"keep").unwrap();
+    let _lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(saved.join("privkey.pem"))
+        .unwrap();
+    let (output, _) = run_mock_with(directory.path(), &[Reply::Issued(RENEWED)], |cmd| {
+        cmd.env("CERTPULL_LOG_LEVEL", "error");
+    });
+    assert_eq!(output.status.code(), Some(1));
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        log.lines()
+            .any(|l| l.contains("key_role=\"active\"") && l.contains("os_error_code=32")),
+        "{log}"
+    );
+    assert!(
+        log.lines()
+            .any(|l| l.contains("key_role=\"backup\"") && l.contains("InvalidData")),
+        "{log}"
+    );
+}
+
 #[test]
 fn corrupt_current_certificate_warns_and_preserves_any_existing_backup() {
     for had_backup in [false, true] {
@@ -646,6 +792,45 @@ fn matching_serial_with_a_symlinked_pem_is_rejected_before_export() {
     assert_eq!(fs::read_link(chain).unwrap(), target);
     assert_eq!(fs::read(target).unwrap(), ORIGINAL.chain.as_bytes());
     assert!(!saved.join("backup").exists());
+}
+
+#[test]
+fn first_save_ignores_an_unused_invalid_backup() {
+    let directory = tempfile::tempdir().unwrap();
+    let saved = directory.path().join("certificates");
+    assert_export(directory.path(), ORIGINAL);
+    assert_export(directory.path(), RENEWED);
+    let backup = saved.join("backup");
+    let before = snapshot_saved_files(&backup);
+    fs::write(backup.join("extra"), b"keep").unwrap();
+    fs::remove_file(saved.join("cert.pem")).unwrap();
+
+    assert_export(directory.path(), RENEWED);
+
+    assert_saved_files_unchanged(&backup, before);
+    assert_eq!(fs::read(backup.join("extra")).unwrap(), b"keep");
+    assert_eq!(backup.read_dir().unwrap().count(), PEM_FILES.len() + 1);
+}
+
+#[test]
+fn interrupted_save_with_mixed_pems_ignores_an_unused_invalid_backup() {
+    let directory = tempfile::tempdir().unwrap();
+    let saved = directory.path().join("certificates");
+    assert_export(directory.path(), ORIGINAL);
+    assert_export(directory.path(), RENEWED);
+    let backup = saved.join("backup");
+    let before = snapshot_saved_files(&backup);
+    fs::write(backup.join("extra"), b"keep").unwrap();
+    fs::write(saved.join("chain.pem"), ORIGINAL.chain).unwrap();
+    let marker = saved.join(".certpull-save-in-progress");
+    fs::write(&marker, []).unwrap();
+
+    assert_export(directory.path(), RENEWED);
+
+    assert!(!marker.exists());
+    assert_saved_files_unchanged(&backup, before);
+    assert_eq!(fs::read(backup.join("extra")).unwrap(), b"keep");
+    assert_eq!(backup.read_dir().unwrap().count(), PEM_FILES.len() + 1);
 }
 
 #[test]

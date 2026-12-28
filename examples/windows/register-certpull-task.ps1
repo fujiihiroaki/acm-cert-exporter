@@ -8,6 +8,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# IsPathRooted also accepts paths that depend on the current drive or directory.
+foreach ($argument in ([ordered]@{ Exe = $Exe; Config = $Config }).GetEnumerator()) {
+    if ($argument.Value -notmatch '\A(?:[A-Za-z]:[\\/]|[\\/]{2}(?![?.][\\/])[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') {
+        throw "-$($argument.Key) must be an absolute Windows path."
+    }
+}
+
 $action = New-ScheduledTaskAction -Execute $Exe -Argument ('--config "{0}"' -f $Config)
 $localStart = [datetime]::Today.AddHours(3)
 $trigger = New-ScheduledTaskTrigger -Daily -At $localStart

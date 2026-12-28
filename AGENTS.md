@@ -65,6 +65,7 @@
 - ビルドを成功させるためだけに、コンパイラやClippyの警告を抑制しない。
 
 ### `unsafe` の個別承認
+- 2026-12-28: `crates/certpull/src/store/windows.rs` の既存の `file_dacl` を保存済みの現行秘密鍵とバックアップ秘密鍵の DACL 確認に再利用することを利用者が承認した。新しい `unsafe` の追加やその他の用途は含まない。
 - 2026-12-24: `crates/certpull/src/store/windows.rs` に既にある `unsafe` の使用を利用者が承認した。対象は、秘密鍵ファイルを ACL 付きで作成して書き込み前に適用結果を検証する処理、アカウントと SID の解決、およびそれらに付随する Win32 のハンドル・ポインター・メモリの管理に限る。
 - この承認は既存の使用に限る。新しい `unsafe` の追加や用途の拡大には別途承認が必要。サービス再起動の SCM 呼び出しは [再起動の設計書](openspec/changes/archive/2026-12-06-add-web-server-restart/design.md) に記録された別の承認に従う。
 

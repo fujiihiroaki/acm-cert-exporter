@@ -25,6 +25,35 @@ const LAYOUT_ORDER: [FileKind; 4] = [
     FileKind::Certificate,
 ];
 
+#[cfg(windows)]
+pub(super) fn key_for_acl_reconciliation(
+    directory: &Path,
+) -> io::Result<Option<std::path::PathBuf>> {
+    let backup = directory.join(BACKUP);
+    if metadata(&backup, invalid_path)?.is_none() {
+        recover(&backup, &directory.join(PREVIOUS))?;
+    }
+    if !metadata(&backup, invalid_path)?.is_some_and(|entry| entry.is_dir())
+        || (!regular_file_present(&backup.join(LAYOUT), invalid_path)?
+            && !regular_file_present(&backup.join(FileKind::PrivateKey.name()), invalid_path)?)
+    {
+        return Ok(None);
+    }
+    let names = validate_generation(&backup)?;
+    Ok(Some(backup.join(FileKind::PrivateKey.file_name(&names))))
+}
+
+#[cfg(windows)]
+pub(super) fn cleanup_after_acl(directory: &Path) -> io::Result<()> {
+    let backup = directory.join(BACKUP);
+    recover(&backup, &directory.join(PREVIOUS))?;
+    let staging = directory.join(STAGING);
+    if metadata(&staging, invalid_path)?.is_some_and(|entry| entry.is_dir()) {
+        remove_staging(&staging)?;
+    }
+    Ok(())
+}
+
 pub(super) fn prepare(
     directory: &Path,
     names: &FileNames,

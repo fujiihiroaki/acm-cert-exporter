@@ -1,3 +1,9 @@
+function New-CertpullDirectoryAcl {
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+    return $acl
+}
+
 function Assert-CertpullPath {
     param([string]$Path, [switch]$Directory)
 

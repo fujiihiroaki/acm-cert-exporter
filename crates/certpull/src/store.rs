@@ -64,10 +64,15 @@ impl FileStore {
     }
 }
 
-impl CertificateStore for FileStore {
-    async fn current_serial(&self) -> Result<Option<String>, ExportError> {
+impl FileStore {
+    async fn check_serial(
+        &self,
+        #[cfg(windows)] remote: Option<String>,
+    ) -> Result<Option<String>, ExportError> {
         let directory = self.directory.clone();
         let names = self.names.clone();
+        #[cfg(windows)]
+        let server_sid = self.server_sid.clone();
         tokio::task::spawn_blocking(move || {
             let interrupted = interrupted(&directory).map_err(ExportError::ReadCurrent)?;
             remove_abandoned_staging(&directory).map_err(ExportError::Write)?;
@@ -81,18 +86,57 @@ impl CertificateStore for FileStore {
                 })
                 .map_err(ExportError::ReadCurrent)?;
             }
-            if interrupted || !complete {
-                return Ok(None);
+            let serial = if interrupted || !complete {
+                Ok(None)
+            } else {
+                read_serial(&directory, &names)
+            };
+            #[cfg(windows)]
+            {
+                let sid = server_sid.as_deref();
+                let active = match &serial {
+                    Ok(Some(_)) => reconcile_key_acl(
+                        &directory,
+                        &directory.join(FileKind::PrivateKey.file_name(&names)),
+                        sid,
+                        "active",
+                        false,
+                    ),
+                    _ => Ok(()),
+                };
+                let updating = match &serial {
+                    Ok(None) => true,
+                    Ok(Some(local)) => remote
+                        .as_deref()
+                        .is_some_and(|s| !certpull_core::same_serial(local, s)),
+                    Err(_) => false,
+                };
+                // 一方の失敗で他方の権限取り消しを妨げない。
+                let backup = reconcile_backup_key_acl(&directory, sid, updating && active.is_ok());
+                active?;
+                if serial.is_ok() && !updating {
+                    backup?;
+                }
             }
-            let pem = fs::read(directory.join(FileKind::Certificate.file_name(&names)))
-                .map_err(ExportError::ReadCurrent)?;
-            if !generation_matches(&directory, &names, &pem).map_err(ExportError::ReadCurrent)? {
-                return Ok(None);
-            }
-            certificate_serial(&pem).map(Some)
+            serial
         })
         .await
         .map_err(|error| ExportError::ReadCurrent(io::Error::other(error)))?
+    }
+}
+
+impl CertificateStore for FileStore {
+    async fn current_serial(&self) -> Result<Option<String>, ExportError> {
+        self.check_serial(
+            #[cfg(windows)]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(windows)]
+    async fn current_serial_for(&self, remote: &str) -> Result<Option<String>, ExportError> {
+        self.check_serial(Some(remote.to_owned())).await
     }
 
     async fn write_all(&self, cert: ExportedCertificate) -> Result<(), ExportError> {
@@ -112,6 +156,81 @@ impl CertificateStore for FileStore {
     }
 }
 
+fn read_serial(directory: &Path, names: &FileNames) -> Result<Option<String>, ExportError> {
+    let pem = fs::read(directory.join(FileKind::Certificate.file_name(names)))
+        .map_err(ExportError::ReadCurrent)?;
+    if generation_matches(directory, names, &pem).map_err(ExportError::ReadCurrent)? {
+        Ok(Some(certificate_serial(&pem)?))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(windows)]
+fn log_key_error(key_role: &str, operation: &str, error: &io::Error, continuing: bool) {
+    let os_error_code = error.raw_os_error();
+    let error_kind = error.kind();
+    if continuing {
+        tracing::warn!(
+            key_role,
+            operation,
+            os_error_code,
+            ?error_kind,
+            "バックアップの ACL 処理に失敗しましたが、証明書の再取得を続けます"
+        );
+    } else {
+        tracing::error!(
+            key_role,
+            operation,
+            os_error_code,
+            ?error_kind,
+            "秘密鍵の確認または ACL 処理に失敗しました"
+        );
+    }
+}
+
+#[cfg(windows)]
+fn reconcile_backup_key_acl(
+    directory: &Path,
+    server_sid: Option<&str>,
+    updating: bool,
+) -> Result<(), ExportError> {
+    let key = backup::key_for_acl_reconciliation(directory).map_err(|error| {
+        log_key_error("backup", "recover_or_validate", &error, updating);
+        ExportError::Backup(error)
+    })?;
+    let acl = key.map_or(Ok(()), |path| {
+        reconcile_key_acl(directory, &path, server_sid, "backup", updating)
+    });
+    let cleanup = backup::cleanup_after_acl(directory).map_err(|error| {
+        log_key_error("backup", "cleanup", &error, updating);
+        ExportError::Backup(error)
+    });
+    acl.and(cleanup)
+}
+
+#[cfg(windows)]
+fn reconcile_key_acl(
+    directory: &Path,
+    key: &Path,
+    server_sid: Option<&str>,
+    key_role: &'static str,
+    updating: bool,
+) -> Result<(), ExportError> {
+    let updated = platform::reconcile_key_acl(directory, key, server_sid).map_err(|error| {
+        log_key_error(key_role, "acl", &error, updating);
+        ExportError::Permission(error)
+    })?;
+    if updated {
+        if key_role == "active" {
+            tracing::info!("現行の秘密鍵の ACL を更新しました");
+        } else {
+            tracing::info!("バックアップの秘密鍵の ACL を更新しました");
+        }
+    }
+    Ok(())
+}
+
 fn generation_matches(directory: &Path, names: &FileNames, leaf: &[u8]) -> io::Result<bool> {
     let chain = fs::read(directory.join(FileKind::Chain.file_name(names)))?;
     let fullchain = fs::read(directory.join(FileKind::Fullchain.file_name(names)))?;
@@ -121,9 +240,13 @@ fn generation_matches(directory: &Path, names: &FileNames, leaf: &[u8]) -> io::R
     let Ok(cert) = CertificateDer::from_pem_slice(leaf) else {
         return Ok(false);
     };
-    let key_pem = Zeroizing::new(fs::read(
-        directory.join(FileKind::PrivateKey.file_name(names)),
-    )?);
+    let path = directory.join(FileKind::PrivateKey.file_name(names));
+    #[cfg(windows)]
+    let key_pem = platform::read_active_key(&path).inspect_err(|error| {
+        log_key_error("active", "read", error, false);
+    })?;
+    #[cfg(unix)]
+    let key_pem = Zeroizing::new(fs::read(path)?);
     let Ok(mut decoder) = Decoder::new_detect_wrap(key_pem.trim_ascii()) else {
         return Ok(false);
     };

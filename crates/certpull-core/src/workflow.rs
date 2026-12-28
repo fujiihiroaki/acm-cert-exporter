@@ -17,6 +17,14 @@ pub trait CertificateStore: Send + Sync {
     /// 一式がそろっていない、または前回の保存が中断した場合は `None` を返す。
     fn current_serial(&self) -> impl Future<Output = Result<Option<String>, ExportError>> + Send;
 
+    /// 更新の要否によって付随処理の失敗を扱い分けるストア向け。
+    fn current_serial_for(
+        &self,
+        _remote: &str,
+    ) -> impl Future<Output = Result<Option<String>, ExportError>> + Send {
+        self.current_serial()
+    }
+
     /// 秘密鍵の権限を制限して保存し、証明書ファイルを最後に入れ替える。
     fn write_all(
         &self,
@@ -44,7 +52,7 @@ pub async fn run(
         return Err(ExportError::NotExportable);
     }
     if store
-        .current_serial()
+        .current_serial_for(&info.serial)
         .await?
         .is_some_and(|serial| same_serial(&serial, &info.serial))
     {
@@ -61,7 +69,7 @@ pub async fn run(
     Ok(Outcome::Exported)
 }
 
-fn same_serial(left: &str, right: &str) -> bool {
+pub fn same_serial(left: &str, right: &str) -> bool {
     fn digits(serial: &str) -> Option<impl Iterator<Item = u8> + '_> {
         let valid = if serial.contains(':') {
             serial
