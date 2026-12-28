@@ -5,8 +5,8 @@ mod settings;
 use std::{ffi::OsString, io::Write, path::PathBuf, process::ExitCode};
 
 use anyhow::{Result, anyhow, bail};
-use certpull::{acm::AcmSource, store::FileStore};
-use certpull_core::{ExportError, Outcome, run};
+use certpull::{acm::AcmSource, diagnostics::trace_error_stack, store::FileStore};
+use certpull_core::{ExportError, FileKind, Outcome, run};
 use restart::Restarter;
 
 const USAGE: &str = "使い方: certpull --config <TOMLファイル> [--log <ログファイル>]";
@@ -38,7 +38,8 @@ fn main() -> ExitCode {
         Ok(settings) => settings,
         Err(error) => return report_startup_failure(timer, &error),
     };
-    let store = FileStore::new(settings.output_dir).with_file_names(settings.file_names);
+    let store =
+        FileStore::new(settings.output_dir.clone()).with_file_names(settings.file_names.clone());
     #[cfg(windows)]
     let store = match store.with_validated_server_account(settings.server_account.as_deref()) {
         Ok(store) => store,
@@ -62,6 +63,26 @@ fn main() -> ExitCode {
     if tracing::subscriber::set_global_default(subscriber).is_err() {
         let _ = writer.finish();
         return report_startup_failure(timer, &anyhow!("ログを初期化できませんでした"));
+    }
+    tracing::debug!(
+        region = %settings.region,
+        certificate_arn = %settings.certificate_arn,
+        output_dir = ?settings.output_dir,
+        cert = FileKind::Certificate.file_name(&settings.file_names),
+        chain = FileKind::Chain.file_name(&settings.file_names),
+        fullchain = FileKind::Fullchain.file_name(&settings.file_names),
+        privkey = FileKind::PrivateKey.file_name(&settings.file_names),
+        web_server_enabled = settings.web_server.is_some(),
+        "有効な設定"
+    );
+    if let Some(server) = &settings.web_server {
+        tracing::debug!(
+            kind = ?server.kind,
+            service = %server.service,
+            action = %server.action,
+            binary = ?server.binary,
+            "有効な Web サーバー設定"
+        );
     }
     let code = match start(
         settings.region,
@@ -131,10 +152,13 @@ fn report_startup_failure(timer: logging::LogTimer, error: &anyhow::Error) -> Ex
     })
 }
 
+// core から戻った失敗で、リリース時も呼び出し履歴にこの関数名を残す。
+#[inline(never)]
 fn start(region: String, arn: String, store: FileStore, restarter: Restarter) -> Result<Outcome> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
+        .inspect_err(|_| trace_error_stack())
         .map_err(|_| anyhow!("非同期ランタイムを起動できませんでした"))?;
     let outcome = runtime.block_on(async {
         let source = AcmSource::load(region, arn).await;
@@ -151,7 +175,7 @@ fn start(region: String, arn: String, store: FileStore, restarter: Restarter) ->
         // SCM がまだ応答していなくても、期限を過ぎて CLI を待たせない。
         runtime.shutdown_background();
     }
-    Ok(outcome?)
+    Ok(outcome.inspect_err(|_| trace_error_stack())?)
 }
 
 fn report_failure(error: &anyhow::Error) -> ExitCode {

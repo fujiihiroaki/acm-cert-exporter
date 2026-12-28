@@ -5,6 +5,7 @@ mod windows;
 
 use std::{process::Stdio, time::Duration};
 
+use certpull::diagnostics::capture_error_stack;
 use certpull_core::{CommandFailure, ExportError, ServiceRestarter};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
@@ -19,29 +20,61 @@ pub(crate) struct Restarter(pub(crate) Option<WebServerSettings>);
 impl ServiceRestarter for Restarter {
     async fn verify_config(&self) -> Result<(), ExportError> {
         if let Some(config) = &self.0 {
-            run_command(config.validation_command(), CONFIG_TIMEOUT)
-                .await
-                .map_err(|detail| ExportError::ConfigTest {
-                    service: config.service.clone(),
-                    detail,
-                })?;
+            verify_service_config(config, config.validation_command()).await?;
         }
         Ok(())
     }
 
     async fn apply(&self) -> Result<(), ExportError> {
         if let Some(config) = &self.0 {
-            config
-                .apply_service()
-                .await
-                .map_err(|detail| ExportError::Restart {
-                    service: config.service.clone(),
-                    action: config.action,
-                    detail,
-                })?;
+            apply_service_operation(config, config.apply_service()).await?;
             tracing::info!(service = %config.service, action = %config.action, "Web サーバーのサービス操作が完了しました");
         }
         Ok(())
+    }
+}
+
+async fn verify_service_config(
+    config: &WebServerSettings,
+    command: Command,
+) -> Result<(), ExportError> {
+    tracing::debug!(service = %config.service, "Web サーバーの設定検証を開始します");
+    run_command(command, CONFIG_TIMEOUT)
+        .await
+        .map_err(|detail| service_config_failure(config, detail))?;
+    tracing::debug!(service = %config.service, "Web サーバーの設定検証が完了しました");
+    Ok(())
+}
+
+async fn apply_service_operation(
+    config: &WebServerSettings,
+    operation: impl Future<Output = Result<(), CommandFailure>>,
+) -> Result<(), ExportError> {
+    tracing::debug!(service = %config.service, action = %config.action, "Web サーバーのサービス操作を開始します");
+    operation
+        .await
+        .map_err(|detail| service_operation_failure(config, detail))?;
+    tracing::debug!(service = %config.service, action = %config.action, "Web サーバーのサービス操作が完了しました");
+    Ok(())
+}
+
+// 最適化で async フレーム名が省かれても、失敗した処理を区別できるようにする。
+#[inline(never)]
+fn service_config_failure(config: &WebServerSettings, detail: CommandFailure) -> ExportError {
+    capture_error_stack();
+    ExportError::ConfigTest {
+        service: config.service.clone(),
+        detail,
+    }
+}
+
+#[inline(never)]
+fn service_operation_failure(config: &WebServerSettings, detail: CommandFailure) -> ExportError {
+    capture_error_stack();
+    ExportError::Restart {
+        service: config.service.clone(),
+        action: config.action,
+        detail,
     }
 }
 
@@ -82,6 +115,7 @@ async fn wait_for_child(child: &mut Child, limit: Duration) -> Result<(), Comman
 #[cfg(test)]
 mod tests {
     use super::*;
+    use certpull::diagnostics::trace_error_stack;
 
     fn fixture(mode: &str) -> Command {
         let mut command = Command::new(std::env::current_exe().unwrap());
@@ -101,6 +135,141 @@ mod tests {
             Ok("wait") => std::thread::sleep(Duration::from_secs(10)),
             _ => {}
         }
+    }
+
+    #[tokio::test]
+    async fn logs_mock_service_steps_without_child_output() {
+        use tracing::instrument::WithSubscriber;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("restart.log");
+        let writer =
+            crate::logging::LogWriter::start(std::fs::File::create(&path).unwrap()).unwrap();
+        let subscriber = crate::logging::subscriber_at_level(
+            tracing::level_filters::LevelFilter::DEBUG,
+            writer.queue(),
+            crate::logging::LogTimer::detect(),
+        );
+        let config = WebServerSettings {
+            kind: crate::settings::ServerKind::Nginx,
+            service: "mock-nginx".into(),
+            action: certpull_core::RestartAction::Restart,
+            binary: std::env::current_exe().unwrap(),
+        };
+        async {
+            verify_service_config(&config, fixture("ok")).await.unwrap();
+            apply_service_operation(&config, async { Ok(()) })
+                .await
+                .unwrap();
+            verify_service_config(&config, fixture("exit"))
+                .await
+                .unwrap_err();
+        }
+        .with_subscriber(subscriber)
+        .await;
+        writer.finish().unwrap();
+        let log = std::fs::read_to_string(path).unwrap();
+        let messages: Vec<_> = log
+            .lines()
+            .map(|line| line.split_once("DEBUG ").unwrap().1)
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "Web サーバーの設定検証を開始します service=mock-nginx",
+                "Web サーバーの設定検証が完了しました service=mock-nginx",
+                "Web サーバーのサービス操作を開始します service=mock-nginx action=restart",
+                "Web サーバーのサービス操作が完了しました service=mock-nginx action=restart",
+                "Web サーバーの設定検証を開始します service=mock-nginx",
+            ]
+        );
+    }
+
+    #[test]
+    fn traces_each_failed_service_step_once() {
+        const STEP: &str = "CERTPULL_TEST_TRACE_STEP";
+
+        // 履歴はプロセスにつき1回なので、失敗経路ごとに別プロセスで確認する。
+        let Some(step) = std::env::var_os(STEP) else {
+            for step in ["verify", "apply"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "restart::tests::traces_each_failed_service_step_once",
+                    ])
+                    .env(STEP, step)
+                    .env("RUST_BACKTRACE", "0")
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{step}: {}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("restart.log");
+        tracing::subscriber::set_global_default(crate::logging::subscriber_at_level(
+            tracing::level_filters::LevelFilter::TRACE,
+            std::fs::File::create(&path).unwrap(),
+            crate::logging::LogTimer::detect(),
+        ))
+        .unwrap();
+        let config = WebServerSettings {
+            kind: crate::settings::ServerKind::Nginx,
+            service: "mock-nginx".into(),
+            action: certpull_core::RestartAction::Restart,
+            binary: std::env::current_exe().unwrap(),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            match step.to_str() {
+                Some("verify") => assert!(matches!(
+                    verify_service_config(&config, fixture("exit")).await,
+                    Err(ExportError::ConfigTest {
+                        detail: CommandFailure::Exited(Some(23)),
+                        ..
+                    })
+                )),
+                Some("apply") => assert!(matches!(
+                    apply_service_operation(&config, async { Err(CommandFailure::TimedOut) }).await,
+                    Err(ExportError::Restart {
+                        detail: CommandFailure::TimedOut,
+                        ..
+                    })
+                )),
+                _ => panic!("予期しないテスト経路: {step:?}"),
+            }
+        });
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(!before.contains("TRACE エラー時の呼び出し履歴"), "{before}");
+        trace_error_stack();
+        trace_error_stack();
+        let log = std::fs::read_to_string(path).unwrap();
+        assert_eq!(
+            log.matches("TRACE エラー時の呼び出し履歴").count(),
+            1,
+            "{log}"
+        );
+        let function = if step == "verify" {
+            "service_config_failure"
+        } else {
+            "service_operation_failure"
+        };
+        assert!(
+            log.lines().any(|line| {
+                line.contains("TRACE 呼び出し履歴のフレーム frame=") && line.contains(function)
+            }),
+            "{log}"
+        );
+        assert!(!log.contains("synthetic-child"), "{log}");
     }
 
     #[tokio::test]

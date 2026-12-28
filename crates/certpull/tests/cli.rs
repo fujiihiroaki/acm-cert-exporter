@@ -115,6 +115,8 @@ fn command_with_config(directory: &Path, config: &Path) -> Command {
 #[derive(Clone, Copy)]
 enum Reply {
     Issued(Generation),
+    DescribeDenied,
+    NotExportable,
     Pending,
     Export(Generation),
     ExportDenied,
@@ -172,13 +174,21 @@ fn run_mock_command_with_export_hook(
                 .unwrap();
             let (target, body) = read_request(&mut stream);
             let status = match reply {
-                Reply::ExportDenied => "403 Forbidden",
+                Reply::DescribeDenied | Reply::ExportDenied => "403 Forbidden",
                 _ => "200 OK",
             };
             let response = match reply {
                 Reply::Issued(generation) => {
                     assert_eq!(target, "CertificateManager.DescribeCertificate");
                     json!({"Certificate": {"Serial": generation.serial, "Status": "ISSUED", "Type": "AMAZON_ISSUED", "Options": {"Export": "ENABLED"}}})
+                }
+                Reply::DescribeDenied => {
+                    assert_eq!(target, "CertificateManager.DescribeCertificate");
+                    json!({"__type": "AccessDeniedException", "message": "DescribeCertificate is not authorized"})
+                }
+                Reply::NotExportable => {
+                    assert_eq!(target, "CertificateManager.DescribeCertificate");
+                    json!({"Certificate": {"Status": "ISSUED", "Type": "AMAZON_ISSUED", "Options": {"Export": "DISABLED"}}})
                 }
                 Reply::Pending => {
                     assert_eq!(target, "CertificateManager.DescribeCertificate");
@@ -478,9 +488,12 @@ fn renewal_after_rollback_warns_about_locked_backup_and_exports() {
         .share_mode(0)
         .open(saved.join("backup/privkey.pem"))
         .unwrap();
-    let (output, _) = run_mock(
+    let (output, _) = run_mock_with(
         directory.path(),
         &[Reply::Issued(RENEWED), Reply::Export(RENEWED)],
+        |cmd| {
+            cmd.env("CERTPULL_LOG_LEVEL", "trace");
+        },
     );
     let log = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{log}");
@@ -490,6 +503,7 @@ fn renewal_after_rollback_warns_about_locked_backup_and_exports() {
             && log.contains("os_error_code=32"),
         "{log}"
     );
+    assert!(!log.contains("TRACE エラー時の呼び出し履歴"), "{log}");
     drop(lock);
     assert_files(&saved, RENEWED);
     assert_files(&saved.join("backup"), ORIGINAL);
@@ -1366,6 +1380,111 @@ fn write_log_config(path: &Path, settings: &str) {
 }
 
 #[test]
+fn debug_logs_effective_settings_and_acm_operations() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let config = dir.join("certpull.toml");
+    write_log_config(&config, "log_level = 'debug'");
+    let (output, _) = run_mock_command(
+        command_with_config(dir, &config),
+        &[Reply::Issued(ORIGINAL), Reply::Export(ORIGINAL)],
+    );
+    assert!(output.status.success());
+    let log = String::from_utf8(output.stderr).unwrap();
+    for (message, fields) in [
+        (
+            "有効な設定",
+            &[
+                "region=ap-northeast-1",
+                "certificate_arn=arn:aws:acm:",
+                "output_dir=",
+                "cert.pem",
+                "chain.pem",
+                "fullchain.pem",
+                "privkey.pem",
+                "web_server_enabled=false",
+            ][..],
+        ),
+        ("ACM の証明書確認を開始します", &[][..]),
+        (
+            "ACM の証明書確認が完了しました",
+            &["status=Issued", "exportable=true", "serial=80:01"][..],
+        ),
+        ("ACM のエクスポートを開始します", &[][..]),
+        ("ACM のエクスポートが完了しました", &[][..]),
+    ] {
+        assert!(
+            log.lines()
+                .any(|line| line.contains(&format!("DEBUG {message}"))
+                    && fields.iter().all(|field| line.contains(field))),
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn debug_distinguishes_update_unchanged_and_export_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let config = dir.join("certpull.toml");
+    write_log_config(&config, "log_level = 'debug'");
+    for (replies, success, present, absent) in [
+        (
+            &[Reply::Issued(ORIGINAL), Reply::Export(ORIGINAL)][..],
+            true,
+            &[
+                "DEBUG 証明書の更新要否を判定しました update_required=true",
+                "DEBUG 証明書一式の保存を開始します",
+                "DEBUG 証明書一式の保存が完了しました",
+            ][..],
+            &["DEBUG バックアップの作成を開始します"][..],
+        ),
+        (
+            &[Reply::Issued(ORIGINAL)][..],
+            true,
+            &["DEBUG 証明書の更新要否を判定しました update_required=false"][..],
+            &[
+                "DEBUG ACM のエクスポートを開始します",
+                "DEBUG 証明書一式の保存を開始します",
+            ][..],
+        ),
+        (
+            &[Reply::Issued(RENEWED), Reply::ExportDenied][..],
+            false,
+            &[
+                "DEBUG 証明書の更新要否を判定しました update_required=true",
+                "DEBUG ACM のエクスポートを開始します",
+                "ERROR error=AWS リクエストに失敗しました",
+            ][..],
+            &[
+                "DEBUG ACM のエクスポートが完了しました",
+                "DEBUG 証明書一式の保存を開始します",
+            ][..],
+        ),
+        (
+            &[Reply::Issued(RENEWED), Reply::Export(RENEWED)][..],
+            true,
+            &[
+                "DEBUG バックアップの作成を開始します",
+                "DEBUG バックアップの作成が完了しました",
+                "DEBUG 証明書一式の保存が完了しました",
+            ][..],
+            &[][..],
+        ),
+    ] {
+        let (output, _) = run_mock_command(command_with_config(dir, &config), replies);
+        assert_eq!(output.status.success(), success);
+        let log = String::from_utf8(output.stderr).unwrap();
+        for entry in present {
+            assert!(log.contains(entry), "missing {entry}: {log}");
+        }
+        for entry in absent {
+            assert!(!log.contains(entry), "unexpected {entry}: {log}");
+        }
+    }
+}
+
+#[test]
 fn logging_uses_config_then_environment_then_cli_and_appends_in_the_working_directory() {
     let directory = tempfile::tempdir().unwrap();
     let dir = directory.path();
@@ -1412,6 +1531,55 @@ fn logging_uses_config_then_environment_then_cli_and_appends_in_the_working_dire
 }
 
 #[test]
+fn trace_shows_file_operations_and_lower_levels_filter_them() {
+    for level in ["info", "debug", "trace"] {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let config = dir.join("certpull.toml");
+        write_log_config(&config, &format!("log_level = '{level}'"));
+        let (output, _) = run_mock_command(
+            command_with_config(dir, &config),
+            &[Reply::Issued(ORIGINAL), Reply::Export(ORIGINAL)],
+        );
+        assert!(output.status.success());
+        let (output, _) = run_mock_command(
+            command_with_config(dir, &config),
+            &[Reply::Issued(RENEWED), Reply::Export(RENEWED)],
+        );
+        assert!(output.status.success());
+        let log = String::from_utf8(output.stderr).unwrap();
+        let has_level = |level| {
+            log.lines()
+                .any(|line| line.split_whitespace().nth(1) == Some(level))
+        };
+        assert_eq!(has_level("DEBUG"), level != "info", "{log}");
+        assert_eq!(has_level("TRACE"), level == "trace", "{log}");
+        if level == "trace" {
+            for file in PEM_FILES {
+                for message in [
+                    "保存用の一時ファイルを作成しました",
+                    "保存先のファイルを入れ替えました",
+                    "バックアップ用の一時ファイルを作成しました",
+                    "バックアップ先へファイルをコピーしました",
+                ] {
+                    assert!(
+                        log.contains(&format!("TRACE {message} file=\"{file}\"")),
+                        "{log}"
+                    );
+                }
+            }
+            for message in [
+                "保存中の印を作成しました",
+                "保存中の印を削除しました",
+                "バックアップの世代を切り替えました",
+            ] {
+                assert!(log.contains(&format!("TRACE {message}")), "{log}");
+            }
+        }
+    }
+}
+
+#[test]
 fn logging_to_a_trace_file_does_not_expose_export_secrets() {
     let directory = tempfile::tempdir().unwrap();
     let dir = directory.path();
@@ -1424,8 +1592,206 @@ fn logging_to_a_trace_file_does_not_expose_export_secrets() {
     assert!(output.stdout.is_empty() && output.stderr.is_empty());
     let log = fs::read_to_string(dir.join("certpull.log")).unwrap();
     assert!(log.contains("証明書一式を保存しました"));
+    assert!(log.contains("TRACE 保存用の一時ファイルを作成しました"));
     assert_no_export_secrets(&log, &passphrase.unwrap(), ORIGINAL);
+    for unexpected in [
+        "FAKEACCESSKEYFORTESTS",
+        "synthetic-credential-for-local-mock-only",
+        "-----BEGIN ",
+        "-----END ",
+    ] {
+        assert!(!log.contains(unexpected));
+    }
     assert_files(&dir.join("certificates"), ORIGINAL);
+}
+
+#[test]
+fn trace_records_one_backtrace_at_each_terminal_failure() {
+    for level in ["debug", "trace"] {
+        for (replies, failure, function, block_write) in [
+            (
+                &[Reply::DescribeDenied][..],
+                "AWS リクエストに失敗しました: DescribeCertificate: アクセスが拒否されました",
+                "describe_certificate",
+                false,
+            ),
+            (
+                &[Reply::Issued(ORIGINAL), Reply::ExportDenied][..],
+                "AWS リクエストに失敗しました",
+                "export_request_failure",
+                false,
+            ),
+            (
+                &[Reply::Issued(ORIGINAL), Reply::Export(ORIGINAL)][..],
+                "証明書ファイルの書き込みに失敗しました",
+                "replace",
+                true,
+            ),
+            (
+                &[Reply::NotExportable][..],
+                "証明書はエクスポートできません",
+                "start",
+                false,
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let dir = directory.path();
+            let config = dir.join("certpull.toml");
+            write_log_config(
+                &config,
+                &format!("log_level = '{level}'\nlog_file = 'failure.log'"),
+            );
+            let blocked = dir.join("certificates").join("chain.pem");
+            let mut command = command_with_config(dir, &config);
+            command.env("RUST_BACKTRACE", "0");
+            let (output, passphrase) =
+                run_mock_command_with_export_hook(command, replies, move || {
+                    if block_write {
+                        fs::create_dir_all(blocked).unwrap();
+                    }
+                });
+            assert!(!output.status.success());
+            assert!(output.stderr.is_empty() && output.stdout.is_empty());
+            let log = fs::read_to_string(dir.join("failure.log")).unwrap();
+            assert_log_timestamps(&log, None);
+            assert!(log.contains(&format!("ERROR error={failure}")), "{log}");
+            assert_eq!(
+                log.matches("TRACE エラー時の呼び出し履歴").count(),
+                usize::from(level == "trace"),
+                "{log}"
+            );
+            let frames: Vec<_> = log
+                .lines()
+                .filter(|line| line.contains("呼び出し履歴のフレーム"))
+                .collect();
+            if level == "trace" {
+                assert!(frames.iter().all(|line| line.contains("TRACE ")), "{log}");
+                assert!(
+                    frames.iter().any(|line| stack_frame_names(line, function)),
+                    "{log}"
+                );
+            } else {
+                assert!(frames.is_empty(), "{log}");
+            }
+            for unexpected in [
+                "DescribeCertificate is not authorized",
+                "ExportCertificate is not authorized",
+                "FAKEACCESSKEYFORTESTS",
+                "synthetic-credential-for-local-mock-only",
+                "-----BEGIN ",
+            ] {
+                assert!(!log.contains(unexpected));
+            }
+            if let Some(passphrase) = passphrase {
+                assert_no_export_secrets(&log, &passphrase, ORIGINAL);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn trace_names_abandoned_staging_cleanup_when_a_file_is_locked() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let saved = dir.join("certificates");
+    fs::create_dir(&saved).unwrap();
+    let abandoned = saved.join(".certpull-abcdefghijklmnop");
+    fs::write(&abandoned, []).unwrap();
+    let _lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&abandoned)
+        .unwrap();
+
+    let (output, _) = run_mock_with(dir, &[Reply::Issued(ORIGINAL)], |cmd| {
+        cmd.env("CERTPULL_LOG_LEVEL", "trace");
+    });
+    assert_storage_failure_frame(
+        &output,
+        "証明書ファイルの書き込みに失敗しました",
+        "remove_abandoned_staging",
+    );
+    assert!(abandoned.is_file());
+}
+
+#[cfg(windows)]
+#[test]
+fn trace_names_current_serial_read_when_the_certificate_is_locked() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    assert_export(dir, ORIGINAL);
+    let _lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(dir.join("certificates/cert.pem"))
+        .unwrap();
+    let (output, _) = run_mock_with(dir, &[Reply::Issued(ORIGINAL)], |cmd| {
+        cmd.env("CERTPULL_LOG_LEVEL", "trace");
+    });
+    assert_storage_failure_frame(
+        &output,
+        "保存済みの証明書の読み取りに失敗しました",
+        "read_serial",
+    );
+}
+
+#[test]
+fn trace_names_backup_validation_when_recovery_finds_an_incomplete_generation() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    assert_export(dir, ORIGINAL);
+    let previous = dir.join("certificates/.certpull-backup-previous");
+    let incomplete = previous.clone();
+    let mut command = command(dir);
+    command.env("CERTPULL_LOG_LEVEL", "trace");
+    let (output, _) = run_mock_command_with_export_hook(
+        command,
+        &[Reply::Issued(RENEWED), Reply::Export(RENEWED)],
+        move || fs::create_dir(incomplete).unwrap(),
+    );
+    assert_storage_failure_frame(
+        &output,
+        "証明書のバックアップに失敗しました",
+        "validate_generation",
+    );
+    assert_files(&dir.join("certificates"), ORIGINAL);
+    assert!(previous.is_dir());
+}
+
+fn assert_storage_failure_frame(output: &std::process::Output, error: &str, function: &str) {
+    let log = std::str::from_utf8(&output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{log}");
+    assert!(log.contains(&format!("ERROR error={error}")), "{log}");
+    assert_eq!(
+        log.matches("TRACE エラー時の呼び出し履歴").count(),
+        1,
+        "{log}"
+    );
+    assert!(
+        log.lines().any(|line| {
+            line.contains("TRACE 呼び出し履歴のフレーム") && stack_frame_names(line, function)
+        }),
+        "missing frame {function}: {log}"
+    );
+}
+
+fn stack_frame_names(line: &str, function: &str) -> bool {
+    line.split_once("frame=")
+        .and_then(|(_, frame)| frame.trim().split_once(": "))
+        .filter(|(index, _)| index.bytes().all(|byte| byte.is_ascii_digit()))
+        .map(|(_, symbol)| {
+            let symbol = symbol
+                .strip_prefix('<')
+                .and_then(|qualified| qualified.rsplit_once(">::").map(|(_, method)| method))
+                .unwrap_or(symbol);
+            symbol.split('<').next().unwrap_or(symbol)
+        })
+        .is_some_and(|symbol| symbol.rsplit("::").find(|part| !part.is_empty()) == Some(function))
 }
 
 #[test]
@@ -1722,11 +2088,27 @@ fn failed_config_check_keeps_saved_files_and_unchanged_run_does_not_retry() {
     let (output, _) = run_mock_with(
         directory.path(),
         &[Reply::Issued(ORIGINAL), Reply::Export(ORIGINAL)],
-        |cmd| enable_restart(cmd, &binary),
+        |cmd| {
+            enable_restart(cmd, &binary);
+            cmd.env("CERTPULL_LOG_LEVEL", "debug")
+                .env("CERTPULL_WEB_SERVER__ACTION", "restart");
+        },
     );
     let log = std::str::from_utf8(&output.stderr).unwrap();
     assert!(!output.status.success());
     assert!(log.contains("設定検証に失敗しました: test-nginx"), "{log}");
+    assert!(
+        log.lines().any(|line| {
+            line.contains("DEBUG 有効な設定") && line.contains("web_server_enabled=true")
+        }),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "DEBUG 有効な Web サーバー設定 kind=Nginx service=test-nginx action=restart binary={binary:?}"
+        )),
+        "{log}"
+    );
     assert_files(&saved, ORIGINAL);
     assert_layout(&saved, false);
     let before = snapshot_saved_files(&saved);

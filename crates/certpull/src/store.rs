@@ -17,6 +17,8 @@ use rustls::{
 use tempfile::{Builder, NamedTempFile, TempPath};
 use zeroize::Zeroizing;
 
+use crate::diagnostics::trace_failure;
+
 #[path = "store/backup.rs"]
 mod backup;
 
@@ -74,7 +76,9 @@ impl FileStore {
         #[cfg(windows)]
         let server_sid = self.server_sid.clone();
         tokio::task::spawn_blocking(move || {
-            let interrupted = interrupted(&directory).map_err(ExportError::ReadCurrent)?;
+            let interrupted = interrupted(&directory)
+                .inspect_err(trace_failure)
+                .map_err(ExportError::ReadCurrent)?;
             remove_abandoned_staging(&directory).map_err(ExportError::Write)?;
             let mut complete = true;
             for kind in FileKind::ALL {
@@ -84,6 +88,7 @@ impl FileStore {
                         "保存済みの PEM の種類が不正です",
                     )
                 })
+                .inspect_err(trace_failure)
                 .map_err(ExportError::ReadCurrent)?;
             }
             let serial = if interrupted || !complete {
@@ -112,7 +117,12 @@ impl FileStore {
                     Err(_) => false,
                 };
                 // 一方の失敗で他方の権限取り消しを妨げない。
-                let backup = reconcile_backup_key_acl(&directory, sid, updating && active.is_ok());
+                let backup = reconcile_backup_key_acl(
+                    &directory,
+                    sid,
+                    updating && active.is_ok(),
+                    serial.is_ok() && !updating && active.is_ok(),
+                );
                 active?;
                 if serial.is_ok() && !updating {
                     backup?;
@@ -121,6 +131,7 @@ impl FileStore {
             serial
         })
         .await
+        .inspect_err(trace_failure)
         .map_err(|error| ExportError::ReadCurrent(io::Error::other(error)))?
     }
 }
@@ -134,9 +145,18 @@ impl CertificateStore for FileStore {
         .await
     }
 
-    #[cfg(windows)]
     async fn current_serial_for(&self, remote: &str) -> Result<Option<String>, ExportError> {
-        self.check_serial(Some(remote.to_owned())).await
+        let serial = self
+            .check_serial(
+                #[cfg(windows)]
+                Some(remote.to_owned()),
+            )
+            .await?;
+        let update_required = !serial
+            .as_deref()
+            .is_some_and(|local| certpull_core::same_serial(local, remote));
+        tracing::debug!(update_required, "証明書の更新要否を判定しました");
+        Ok(serial)
     }
 
     async fn write_all(&self, cert: ExportedCertificate) -> Result<(), ExportError> {
@@ -144,6 +164,7 @@ impl CertificateStore for FileStore {
         let names = self.names.clone();
         #[cfg(windows)]
         let server_sid = self.server_sid.clone();
+        tracing::debug!("証明書一式の保存を開始します");
         tokio::task::spawn_blocking(move || {
             #[cfg(windows)]
             let create_key = |path: &Path| platform::private_file(path, server_sid.as_deref());
@@ -152,15 +173,20 @@ impl CertificateStore for FileStore {
             save(&directory, &names, cert, create_key)
         })
         .await
-        .map_err(|error| ExportError::Write(io::Error::other(error)))?
+        .inspect_err(trace_failure)
+        .map_err(|error| ExportError::Write(io::Error::other(error)))??;
+        tracing::debug!("証明書一式の保存が完了しました");
+        Ok(())
     }
 }
 
+#[inline(never)]
 fn read_serial(directory: &Path, names: &FileNames) -> Result<Option<String>, ExportError> {
     let pem = fs::read(directory.join(FileKind::Certificate.file_name(names)))
+        .inspect_err(trace_failure)
         .map_err(ExportError::ReadCurrent)?;
     if generation_matches(directory, names, &pem).map_err(ExportError::ReadCurrent)? {
-        Ok(Some(certificate_serial(&pem)?))
+        Ok(Some(certificate_serial(&pem).inspect_err(trace_failure)?))
     } else {
         Ok(None)
     }
@@ -179,6 +205,7 @@ fn log_key_error(key_role: &str, operation: &str, error: &io::Error, continuing:
             "バックアップの ACL 処理に失敗しましたが、証明書の再取得を続けます"
         );
     } else {
+        trace_failure(error);
         tracing::error!(
             key_role,
             operation,
@@ -194,18 +221,22 @@ fn reconcile_backup_key_acl(
     directory: &Path,
     server_sid: Option<&str>,
     updating: bool,
+    terminal: bool,
 ) -> Result<(), ExportError> {
-    let key = backup::key_for_acl_reconciliation(directory).map_err(|error| {
+    // 更新を続ける場合や、別のエラーを返す場合は、ここで履歴を消費しない。
+    let on_error: fn(&io::Error) = if terminal { trace_failure } else { |_| {} };
+    let key = backup::key_for_acl_reconciliation(directory, on_error).map_err(|error| {
         log_key_error("backup", "recover_or_validate", &error, updating);
         ExportError::Backup(error)
     })?;
     let acl = key.map_or(Ok(()), |path| {
         reconcile_key_acl(directory, &path, server_sid, "backup", updating)
     });
-    let cleanup = backup::cleanup_after_acl(directory).map_err(|error| {
-        log_key_error("backup", "cleanup", &error, updating);
-        ExportError::Backup(error)
-    });
+    let cleanup = backup::cleanup_after_acl(directory, if acl.is_ok() { on_error } else { |_| {} })
+        .map_err(|error| {
+            log_key_error("backup", "cleanup", &error, updating);
+            ExportError::Backup(error)
+        });
     acl.and(cleanup)
 }
 
@@ -231,9 +262,12 @@ fn reconcile_key_acl(
     Ok(())
 }
 
+#[inline(never)]
 fn generation_matches(directory: &Path, names: &FileNames, leaf: &[u8]) -> io::Result<bool> {
-    let chain = fs::read(directory.join(FileKind::Chain.file_name(names)))?;
-    let fullchain = fs::read(directory.join(FileKind::Fullchain.file_name(names)))?;
+    let chain =
+        fs::read(directory.join(FileKind::Chain.file_name(names))).inspect_err(trace_failure)?;
+    let fullchain = fs::read(directory.join(FileKind::Fullchain.file_name(names)))
+        .inspect_err(trace_failure)?;
     if fullchain.strip_prefix(leaf) != Some(chain.as_slice()) {
         return Ok(false);
     }
@@ -246,7 +280,7 @@ fn generation_matches(directory: &Path, names: &FileNames, leaf: &[u8]) -> io::R
         log_key_error("active", "read", error, false);
     })?;
     #[cfg(unix)]
-    let key_pem = Zeroizing::new(fs::read(path)?);
+    let key_pem = Zeroizing::new(fs::read(path).inspect_err(trace_failure)?);
     let Ok(mut decoder) = Decoder::new_detect_wrap(key_pem.trim_ascii()) else {
         return Ok(false);
     };
@@ -280,14 +314,18 @@ fn staging() -> Builder<'static, 'static> {
     builder
 }
 
+#[inline(never)]
 fn remove_abandoned_staging(directory: &Path) -> io::Result<()> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
+        Err(error) => {
+            trace_failure(&error);
+            return Err(error);
+        }
     };
     for entry in entries {
-        let entry = entry?;
+        let entry = entry.inspect_err(trace_failure)?;
         let name = entry.file_name();
         let Some(random) = name
             .to_str()
@@ -304,12 +342,18 @@ fn remove_abandoned_staging(directory: &Path) -> io::Result<()> {
             Ok(entry) if entry.is_file() && !platform::is_link(&entry) => {}
             Ok(_) => continue,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+            Err(error) => {
+                trace_failure(&error);
+                return Err(error);
+            }
         }
         match platform::remove_file(&entry.path()) {
-            Ok(()) => {}
+            Ok(()) => tracing::trace!(file = ?name, "残った作業ファイルを削除しました"),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            Err(error) => {
+                trace_failure(&error);
+                return Err(error);
+            }
         }
     }
     Ok(())
@@ -363,7 +407,9 @@ impl<P: FilePlatform> StorageOperations for FileOperations<'_, P> {
     type Staged = TempPath;
 
     fn prepare(&self) -> Result<(), ExportError> {
-        fs::create_dir_all(self.directory).map_err(ExportError::Write)
+        fs::create_dir_all(self.directory)
+            .inspect_err(trace_failure)
+            .map_err(ExportError::Write)
     }
 
     fn backup_serials(&self) -> Result<Option<(String, Option<String>)>, ExportError> {
@@ -375,37 +421,57 @@ impl<P: FilePlatform> StorageOperations for FileOperations<'_, P> {
     }
 
     fn stage(&self, kind: FileKind, bytes: &[u8]) -> Result<TempPath, ExportError> {
-        if kind == FileKind::PrivateKey {
-            return stage(
-                self.platform
-                    .private_file(self.directory)
-                    .map_err(ExportError::Permission)?,
-                bytes,
-            );
-        }
-        stage(
-            platform::public_file(self.directory).map_err(ExportError::Write)?,
-            bytes,
-        )
+        let file = if kind == FileKind::PrivateKey {
+            self.platform
+                .private_file(self.directory)
+                .inspect_err(trace_failure)
+                .map_err(ExportError::Permission)?
+        } else {
+            platform::public_file(self.directory)
+                .inspect_err(trace_failure)
+                .map_err(ExportError::Write)?
+        };
+        tracing::trace!(
+            file = kind.file_name(self.names),
+            "保存用の一時ファイルを作成しました"
+        );
+        stage(file, bytes)
     }
 
+    // 最適化したバイナリの呼び出し履歴にも、失敗したファイル操作の名前を残す。
+    #[inline(never)]
     fn replace(&self, kind: FileKind, temp: TempPath) -> Result<(), ExportError> {
         self.platform
             .persist(temp, &self.directory.join(kind.file_name(self.names)))
-            .map_err(ExportError::Write)
+            .inspect_err(trace_failure)
+            .map_err(ExportError::Write)?;
+        tracing::trace!(
+            file = kind.file_name(self.names),
+            "保存先のファイルを入れ替えました"
+        );
+        Ok(())
     }
 
     fn begin_replace(&self) -> Result<(), ExportError> {
-        if !interrupted(self.directory).map_err(ExportError::Write)? {
+        if !interrupted(self.directory)
+            .inspect_err(trace_failure)
+            .map_err(ExportError::Write)?
+        {
             fs::File::create_new(self.directory.join(IN_PROGRESS))
                 .and_then(|file| file.sync_all())
+                .inspect_err(trace_failure)
                 .map_err(ExportError::Write)?;
+            tracing::trace!("保存中の印を作成しました");
         }
         Ok(())
     }
 
     fn finish_replace(&self) -> Result<(), ExportError> {
-        platform::remove_file(&self.directory.join(IN_PROGRESS)).map_err(ExportError::Write)
+        platform::remove_file(&self.directory.join(IN_PROGRESS))
+            .inspect_err(trace_failure)
+            .map_err(ExportError::Write)?;
+        tracing::trace!("保存中の印を削除しました");
+        Ok(())
     }
 }
 
@@ -432,9 +498,15 @@ fn metadata(path: &Path, invalid_path: fn() -> io::Error) -> io::Result<Option<M
     }
 }
 
+#[inline(never)]
 fn stage(mut file: NamedTempFile, bytes: &[u8]) -> Result<TempPath, ExportError> {
-    file.write_all(bytes).map_err(ExportError::Write)?;
-    file.as_file().sync_all().map_err(ExportError::Write)?;
+    file.write_all(bytes)
+        .inspect_err(trace_failure)
+        .map_err(ExportError::Write)?;
+    file.as_file()
+        .sync_all()
+        .inspect_err(trace_failure)
+        .map_err(ExportError::Write)?;
     Ok(file.into_temp_path())
 }
 

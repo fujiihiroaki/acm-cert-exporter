@@ -6,6 +6,7 @@ use aws_sdk_acm::{
     Client,
     config::Region,
     error::{ProvideErrorMetadata, SdkError},
+    operation::describe_certificate::{DescribeCertificateError, DescribeCertificateOutput},
     primitives::Blob,
     types::{CertificateExport, CertificateStatus, CertificateType},
 };
@@ -14,6 +15,8 @@ use certpull_core::{
     SecretPem,
 };
 use tracing::instrument::WithSubscriber;
+
+use crate::diagnostics::{capture_error_stack, trace_failure};
 
 const ACM_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
 const ACM_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -47,44 +50,18 @@ fn sdk_config_loader(region: String) -> ConfigLoader {
 
 impl CertificateSource for AcmSource {
     async fn describe(&self) -> Result<CertificateInfo, ExportError> {
+        tracing::debug!("ACM の証明書確認を開始します");
         let result = self
             .client
             .describe_certificate()
             .certificate_arn(&self.arn)
             .send()
-            .await
-            .map_err(|error| request_error(&error, "DescribeCertificate"))?;
-        let cert = result.certificate().ok_or(ExportError::Aws {
-            operation: "DescribeCertificate",
-            reason: "応答に証明書情報がありません",
-        })?;
-        let status = match cert.status() {
-            Some(CertificateStatus::Issued) => CertStatus::Issued,
-            Some(CertificateStatus::PendingValidation) => CertStatus::PendingValidation,
-            Some(CertificateStatus::Inactive) => CertStatus::Inactive,
-            Some(CertificateStatus::Expired) => CertStatus::Expired,
-            Some(CertificateStatus::ValidationTimedOut) => CertStatus::ValidationTimedOut,
-            Some(CertificateStatus::Revoked) => CertStatus::Revoked,
-            Some(CertificateStatus::Failed) => CertStatus::Failed,
-            _ => CertStatus::Unknown,
-        };
-        let exportable = cert.r#type() == Some(&CertificateType::AmazonIssued)
-            && cert.options().and_then(|o| o.export()) == Some(&CertificateExport::Enabled);
-        let serial = cert.serial().unwrap_or_default();
-        if status == CertStatus::Issued && exportable && serial.is_empty() {
-            return Err(ExportError::Aws {
-                operation: "DescribeCertificate",
-                reason: "応答にシリアル番号がありません",
-            });
-        }
-        Ok(CertificateInfo {
-            serial: serial.into(),
-            status,
-            exportable,
-        })
+            .await;
+        describe_certificate(result)
     }
 
     async fn export(&self, passphrase: &Passphrase) -> Result<ExportedCertificate, ExportError> {
+        tracing::debug!("ACM のエクスポートを開始します");
         let result = self
             .client
             .export_certificate()
@@ -94,37 +71,110 @@ impl CertificateSource for AcmSource {
             // SDK の HTTP トレースは passphrase を含むリクエスト本文を出力し得る。
             .with_subscriber(tracing::subscriber::NoSubscriber::default())
             .await
-            .map_err(|error| request_error(&error, "ExportCertificate"))?;
-        let mut certificate =
-            result
-                .certificate
-                .filter(|pem| !pem.is_empty())
-                .ok_or(ExportError::Aws {
-                    operation: "ExportCertificate",
-                    reason: "応答に証明書がありません",
-                })?;
+            .map_err(export_request_failure)?;
+        let mut certificate = result
+            .certificate
+            .filter(|pem| !pem.is_empty())
+            .ok_or(ExportError::Aws {
+                operation: "ExportCertificate",
+                reason: "応答に証明書がありません",
+            })
+            .inspect_err(trace_failure)?;
         let chain = result
             .certificate_chain
             .filter(|pem| !pem.is_empty())
             .ok_or(ExportError::Aws {
                 operation: "ExportCertificate",
                 reason: "応答に証明書チェーンがありません",
-            })?;
+            })
+            .inspect_err(trace_failure)?;
         // cert.pem と chain.pem をそのまま連結しても PEM の境界が改行で区切られるようにする。
         if !certificate.ends_with('\n') {
             certificate.push('\n');
         }
-        let encrypted = result.private_key.as_deref().ok_or(ExportError::Aws {
-            operation: "ExportCertificate",
-            reason: "応答に秘密鍵がありません",
-        })?;
-        let private_key = SecretPem::decrypt(encrypted, passphrase)?;
+        let encrypted = result
+            .private_key
+            .as_deref()
+            .ok_or(ExportError::Aws {
+                operation: "ExportCertificate",
+                reason: "応答に秘密鍵がありません",
+            })
+            .inspect_err(trace_failure)?;
+        let private_key = SecretPem::decrypt(encrypted, passphrase).inspect_err(trace_failure)?;
+        tracing::debug!("ACM のエクスポートが完了しました");
         Ok(ExportedCertificate {
             certificate,
             chain,
             private_key,
         })
     }
+}
+
+// リリース時に async フレーム名が省かれても、証明書確認の失敗を識別できるようにする。
+#[inline(never)]
+fn describe_certificate(
+    result: Result<DescribeCertificateOutput, SdkError<DescribeCertificateError>>,
+) -> Result<CertificateInfo, ExportError> {
+    let result = result
+        .inspect_err(trace_failure)
+        .map_err(|error| request_error(&error, "DescribeCertificate"))?;
+    let cert = result
+        .certificate()
+        .ok_or(ExportError::Aws {
+            operation: "DescribeCertificate",
+            reason: "応答に証明書情報がありません",
+        })
+        .inspect_err(trace_failure)?;
+    let status = match cert.status() {
+        Some(CertificateStatus::Issued) => CertStatus::Issued,
+        Some(CertificateStatus::PendingValidation) => CertStatus::PendingValidation,
+        Some(CertificateStatus::Inactive) => CertStatus::Inactive,
+        Some(CertificateStatus::Expired) => CertStatus::Expired,
+        Some(CertificateStatus::ValidationTimedOut) => CertStatus::ValidationTimedOut,
+        Some(CertificateStatus::Revoked) => CertStatus::Revoked,
+        Some(CertificateStatus::Failed) => CertStatus::Failed,
+        _ => CertStatus::Unknown,
+    };
+    let exportable = cert.r#type() == Some(&CertificateType::AmazonIssued)
+        && cert.options().and_then(|o| o.export()) == Some(&CertificateExport::Enabled);
+    let serial = cert.serial().unwrap_or_default();
+    if status == CertStatus::Issued && exportable && serial.is_empty() {
+        capture_error_stack();
+        return Err(ExportError::Aws {
+            operation: "DescribeCertificate",
+            reason: "応答にシリアル番号がありません",
+        });
+    }
+    tracing::debug!(
+        ?status,
+        exportable,
+        serial = %serial_for_log(serial),
+        "ACM の証明書確認が完了しました"
+    );
+    Ok(CertificateInfo {
+        serial: serial.into(),
+        status,
+        exportable,
+    })
+}
+
+fn serial_for_log(serial: &str) -> &str {
+    if serial.is_empty() {
+        "(なし)"
+    } else if serial.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
+        serial
+    } else {
+        "(不正な形式)"
+    }
+}
+
+// リリース時に async フレーム名が省かれても、失敗した操作を識別できるようにする。
+#[inline(never)]
+fn export_request_failure<E: Error + ProvideErrorMetadata + 'static>(
+    error: SdkError<E>,
+) -> ExportError {
+    capture_error_stack();
+    request_error(&error, "ExportCertificate")
 }
 
 fn request_error<E: Error + ProvideErrorMetadata + 'static>(
@@ -184,6 +234,14 @@ mod tests {
 
     const ARN: &str =
         "arn:aws:acm:us-east-1:000000000000:certificate/01234567-0123-0123-0123-0123456789ab";
+
+    #[test]
+    fn serial_log_preserves_hex_and_replaces_empty_or_invalid_values() {
+        assert_eq!(serial_for_log("80:aF"), "80:aF");
+        assert_eq!(serial_for_log(""), "(なし)");
+        assert_eq!(serial_for_log("80:g1"), "(不正な形式)");
+        assert_eq!(serial_for_log("80:01\n"), "(不正な形式)");
+    }
 
     fn mock_config(http: impl HttpClient + 'static, authenticated: bool) -> ConfigLoader {
         let mut env = vec![("AWS_EC2_METADATA_DISABLED", "true")];

@@ -400,6 +400,7 @@ fn retry_fs_operation<T>(
         match operation() {
             Err(error) if retries > 0 && should_retry(&error) => {
                 retries -= 1;
+                trace_retry(SHARING_RETRIES - retries, &error);
                 wait(RETRY_DELAY);
             }
             result => return result,
@@ -422,12 +423,21 @@ fn persist_with_retry(
             Ok(()) => return Ok(()),
             Err(failure) if retries > 0 && retryable(&failure.error, target) => {
                 retries -= 1;
+                trace_retry(SHARING_RETRIES - retries, &failure.error);
                 temp = failure.path;
                 wait(RETRY_DELAY);
             }
             Err(failure) => return Err(failure.error),
         }
     }
+}
+
+fn trace_retry(attempt: usize, error: &io::Error) {
+    tracing::trace!(
+        retry = attempt,
+        os_error_code = error.raw_os_error(),
+        "ファイル操作を再試行します"
+    );
 }
 
 fn retryable(error: &io::Error, target: &Path) -> bool {
@@ -457,6 +467,9 @@ mod tests {
     use super::*;
     use certpull_core::CertificateStore;
     use std::fs;
+
+    // TRACE の subscriber を設定する間、別のテストに trace_retry の callsite を登録させない。
+    static RETRY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
     fn identifies_junction_as_reparse_point_but_not_ordinary_directory_or_file() {
@@ -494,6 +507,7 @@ mod tests {
 
     #[test]
     fn directory_operations_retry_only_sharing_or_access_denied_and_are_bounded() {
+        let _guard = RETRY_TEST_LOCK.blocking_lock();
         for (code, expected_waits) in [
             (ERROR_SHARING_VIOLATION, 4),
             (ERROR_ACCESS_DENIED, 4),
@@ -513,7 +527,34 @@ mod tests {
     }
 
     #[test]
+    fn traces_each_retry_with_the_sharing_violation_code() {
+        let _guard = RETRY_TEST_LOCK.blocking_lock();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("retry.log");
+        let file = fs::File::create(&path).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::sync::Mutex::new(file))
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            retry_directory_operation(|| Err(io::Error::from_raw_os_error(32)), |_| {})
+                .unwrap_err();
+        });
+        let log = fs::read_to_string(path).unwrap();
+        assert_eq!(log.lines().count(), 4, "{log}");
+        for (index, line) in log.lines().enumerate() {
+            assert!(
+                line.contains("TRACE") && line.contains("os_error_code=32"),
+                "{line}"
+            );
+            assert!(line.contains(&format!("retry={}", index + 1)), "{line}");
+        }
+    }
+
+    #[test]
     fn removes_file_after_sharing_lock_is_released_and_bounds_retries() {
+        let _guard = RETRY_TEST_LOCK.blocking_lock();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("locked");
         fs::write(&path, []).unwrap();
@@ -547,6 +588,7 @@ mod tests {
 
     #[test]
     fn renames_backup_after_a_directory_handle_releases_the_lock() {
+        let _guard = RETRY_TEST_LOCK.blocking_lock();
         use windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
         let directory = tempfile::tempdir().unwrap();
@@ -624,6 +666,7 @@ mod tests {
 
     #[test]
     fn acl_reconciliation_skips_matching_keys_and_retries_after_a_sharing_lock() {
+        let _guard = RETRY_TEST_LOCK.blocking_lock();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("key.pem");
         let mut staged = private_file(directory.path(), None).unwrap();
@@ -833,6 +876,7 @@ mod tests {
 
     #[tokio::test]
     async fn backup_acl_is_revoked_before_cleanup_of_locked_directories() {
+        let _guard = RETRY_TEST_LOCK.lock().await;
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let owner = process_sid().unwrap();
@@ -873,6 +917,7 @@ mod tests {
 
     #[test]
     fn key_open_retries_only_sharing_violations_and_is_bounded() {
+        let _guard = RETRY_TEST_LOCK.blocking_lock();
         let directory = tempfile::tempdir().unwrap();
         let key = directory.path().join("privkey.pem");
         fs::write(&key, b"test").unwrap();
@@ -909,6 +954,7 @@ mod tests {
 
     #[test]
     fn sharing_violation_retries_and_then_replaces_the_file() {
+        let _guard = RETRY_TEST_LOCK.blocking_lock();
         let directory = tempfile::tempdir().unwrap();
         let target = directory.path().join("cert.pem");
         fs::write(&target, b"old").unwrap();
@@ -963,6 +1009,7 @@ mod tests {
 
     #[test]
     fn persistent_sharing_violation_is_bounded_and_leaves_the_target_intact() {
+        let _guard = RETRY_TEST_LOCK.blocking_lock();
         let directory = tempfile::tempdir().unwrap();
         let target = directory.path().join("cert.pem");
         fs::write(&target, b"old").unwrap();
