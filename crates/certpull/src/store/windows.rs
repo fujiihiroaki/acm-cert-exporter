@@ -459,6 +459,27 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn identifies_junction_as_reparse_point_but_not_ordinary_directory_or_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        let file = root.join("ordinary.pem");
+        fs::write(&file, []).unwrap();
+        let output = std::process::Command::new("cmd.exe")
+            .current_dir(root)
+            .args(["/d", "/c", "mklink", "/j", "junction", "target"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+
+        let junction = fs::symlink_metadata(root.join("junction")).unwrap();
+        assert!(is_link(&junction));
+        assert!(!is_link(&fs::symlink_metadata(target).unwrap()));
+        assert!(!is_link(&fs::symlink_metadata(file).unwrap()));
+    }
+
+    #[test]
     fn win_error_preserves_os_codes_and_other_hresult_sources() {
         let denied = win_error(ERROR_ACCESS_DENIED.into());
         assert_eq!(denied.raw_os_error(), Some(5));

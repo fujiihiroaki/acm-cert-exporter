@@ -277,8 +277,12 @@ fn assert_no_export_secrets(log: &str, passphrase: &[u8], generation: Generation
 }
 
 fn assert_files(saved: &Path, generation: Generation) {
+    assert_files_with_certificate_name(saved, generation, "cert.pem");
+}
+
+fn assert_files_with_certificate_name(saved: &Path, generation: Generation, cert_name: &str) {
     assert_eq!(
-        fs::read(saved.join("cert.pem")).unwrap(),
+        fs::read(saved.join(cert_name)).unwrap(),
         generation.leaf.as_bytes()
     );
     assert_eq!(
@@ -795,6 +799,55 @@ fn matching_serial_with_a_symlinked_pem_is_rejected_before_export() {
 }
 
 #[test]
+#[cfg(windows)]
+fn pem_junction_is_rejected_before_export_even_during_recovery() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let saved = root.join("certificates");
+    assert_export(root, ORIGINAL);
+    let target = root.join("junction-target");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("sentinel"), b"keep").unwrap();
+    fs::remove_file(saved.join("chain.pem")).unwrap();
+    fs::remove_file(saved.join("fullchain.pem")).unwrap();
+    let junction = Command::new("cmd.exe")
+        .current_dir(root)
+        .args([
+            "/d",
+            "/c",
+            "mklink",
+            "/j",
+            r"certificates\fullchain.pem",
+            "junction-target",
+        ])
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    let marker = saved.join(".certpull-save-in-progress");
+    fs::write(&marker, []).unwrap();
+
+    let (output, _) = run_mock(root, &[Reply::Issued(RENEWED)]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        log.contains("保存済みの証明書の読み取りに失敗しました"),
+        "{log}"
+    );
+    assert_eq!(
+        fs::read(saved.join("cert.pem")).unwrap(),
+        ORIGINAL.leaf.as_bytes()
+    );
+    assert!(!saved.join("chain.pem").exists());
+    assert!(!saved.join("backup").exists());
+    assert!(marker.is_file());
+    assert_eq!(
+        fs::read(saved.join("fullchain.pem").join("sentinel")).unwrap(),
+        b"keep"
+    );
+}
+
+#[test]
 fn first_save_ignores_an_unused_invalid_backup() {
     let directory = tempfile::tempdir().unwrap();
     let saved = directory.path().join("certificates");
@@ -945,6 +998,41 @@ fn invalid_file_names_fail_before_acm_and_output_access() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("file_names.privkey"));
     assert!(!dir.path().join("certificates").exists());
     assert!(!dir.path().join("outside.key").exists());
+}
+
+#[test]
+fn renaming_only_the_certificate_rewrites_the_other_pems_and_keeps_the_old_name() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let saved = root.join("certificates");
+    assert_export(root, ORIGINAL);
+    let [old_cert, ..] = snapshot_saved_files(&saved);
+    let config = config_with_names(root, "cert = 'server.crt'");
+
+    let (output, _) = run_mock_command(
+        command_with_config(root, &config),
+        &[Reply::Issued(ORIGINAL), Reply::Export(ORIGINAL)],
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(!saved.join("backup").exists());
+    let old_path = saved.join("cert.pem");
+    assert_eq!(
+        fs::read(&old_path).unwrap().as_slice(),
+        old_cert.bytes.as_slice()
+    );
+    assert_eq!(
+        fs::metadata(&old_path).unwrap().modified().unwrap(),
+        old_cert.modified
+    );
+    for name in ["chain.pem", "fullchain.pem", "privkey.pem"] {
+        assert_ne!(
+            fs::metadata(saved.join(name)).unwrap().modified().unwrap(),
+            old_cert.modified,
+            "{name}"
+        );
+    }
+    assert_files_with_certificate_name(&saved, ORIGINAL, "server.crt");
 }
 
 #[test]

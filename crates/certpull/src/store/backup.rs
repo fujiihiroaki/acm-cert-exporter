@@ -132,7 +132,7 @@ pub(super) fn create(
             &previous,
             had_backup,
             platform::rename_dir,
-            platform::remove_backup_dir,
+            |path| platform.remove_retired_backup(path),
         )
     })();
     if result.is_err() {

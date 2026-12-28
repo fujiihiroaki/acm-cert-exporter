@@ -334,6 +334,7 @@ fn save(
 trait FilePlatform {
     fn private_file(&self, directory: &Path) -> io::Result<NamedTempFile>;
     fn persist(&self, temp: TempPath, target: &Path) -> io::Result<()>;
+    fn remove_retired_backup(&self, path: &Path) -> io::Result<()>;
 }
 
 struct NativePlatform<F>(F);
@@ -345,6 +346,10 @@ impl<F: Fn(&Path) -> io::Result<NamedTempFile>> FilePlatform for NativePlatform<
 
     fn persist(&self, temp: TempPath, target: &Path) -> io::Result<()> {
         platform::persist(temp, target)
+    }
+
+    fn remove_retired_backup(&self, path: &Path) -> io::Result<()> {
+        platform::remove_backup_dir(path)
     }
 }
 
@@ -581,6 +586,80 @@ mod tests {
         }
         assert_eq!(path.read_dir().unwrap().count(), 5);
         assert_eq!(backup.read_dir().unwrap().count(), 4);
+    }
+
+    #[test]
+    fn retired_backup_cleanup_failure_warns_and_still_replaces_current_pems() {
+        struct CleanupFails;
+
+        impl FilePlatform for CleanupFails {
+            fn private_file(&self, directory: &Path) -> io::Result<NamedTempFile> {
+                #[cfg(windows)]
+                return platform::private_file(directory, None);
+                #[cfg(unix)]
+                return platform::private_file(directory);
+            }
+
+            fn persist(&self, temp: TempPath, target: &Path) -> io::Result<()> {
+                platform::persist(temp, target)
+            }
+
+            fn remove_retired_backup(&self, path: &Path) -> io::Result<()> {
+                assert!(path.ends_with(".certpull-backup-previous"));
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let names = FileNames::default();
+        let backup = path.join("backup");
+        existing_generation(path);
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join(LEAF_NAME), &sample().certificate).unwrap();
+        for name in [CHAIN_NAME, FULLCHAIN_NAME, KEY_NAME] {
+            fs::write(backup.join(name), b"retired").unwrap();
+        }
+        let log = path.join("run.log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(fs::File::create(&log).unwrap())
+            .finish();
+        let cert = sample();
+        let fullchain = cert.fullchain();
+        let expected = [
+            (LEAF_NAME, cert.certificate.as_bytes()),
+            (CHAIN_NAME, cert.chain.as_bytes()),
+            (FULLCHAIN_NAME, fullchain.as_bytes()),
+            (KEY_NAME, cert.private_key.expose_bytes()),
+        ];
+        tracing::subscriber::with_default(subscriber, || {
+            save_certificate(
+                &FileOperations {
+                    directory: path,
+                    names: &names,
+                    platform: CleanupFails,
+                },
+                sample(),
+            )
+            .unwrap();
+        });
+
+        let log = fs::read_to_string(log).unwrap();
+        assert!(log.lines().any(|line| {
+            line.contains("WARN") && line.contains("退避した旧バックアップを削除できませんでした")
+        }));
+        for (name, bytes) in expected {
+            assert!(fs::read(path.join(name)).unwrap() == bytes, "{name}");
+        }
+        for (name, bytes) in old_files(&key_pem(0x11)) {
+            assert!(
+                fs::read(backup.join(name)).unwrap() == bytes.as_bytes(),
+                "{name}"
+            );
+        }
+        assert!(path.join(".certpull-backup-previous").is_dir());
+        assert!(!path.join(IN_PROGRESS).exists());
     }
 
     #[tokio::test]
