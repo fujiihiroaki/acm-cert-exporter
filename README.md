@@ -7,7 +7,7 @@
 </p>
 
 <p style="text-align: center">
-<a href="README.md">[English]</a> | <a href="README.ja.md">[Japanese]</a>
+<a href="README.md">[English]</a> | <a href="README.ja.md">[日本語]</a>
 </p>
 
 Saves exportable public certificates from AWS Certificate Manager (ACM) for Apache/nginx on Windows or Linux.  
@@ -15,7 +15,7 @@ Each time it runs, it compares the serial numbers of the certificates in ACM wit
 If enabled in the configuration, it verifies the web server configuration after saving and reloads or restarts the service.
 
 ## 1. Configuration and Execution
-------------------
+
 Copy [`examples/certpull.toml`](examples/certpull.toml) and update the region, SSL/TLS certificate ARN, and destination path to match your environment.
 The ARN in the example is a dummy value.
 
@@ -294,7 +294,6 @@ Even if the “Saving…” indicator remains, if the current set of four files 
 Temporary backup files left in the root directory of the destination folder due to a forced termination will be deleted during the next update check. They will also be deleted if the certificates have not changed. On Windows, if the deletion of temporary files or the “Saving…” indicator is prevented by a share lock, the system will retry up to four times at short intervals. If deletion is still not possible, an error will be reported and the process will be terminated.
 
 ## 2. Daily Execution
-------------------
 
 Ensure that the standard AWS SDK authentication chain is available for the account used to run the scheduler. Environment variables set in an interactive shell may not be carried over to scheduled executions. Specify an absolute path for `output_dir` in the configuration file.
 
