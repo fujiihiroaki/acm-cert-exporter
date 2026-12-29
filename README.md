@@ -1,230 +1,236 @@
-# certpull
+# <h1 style="text-align: center">CertPull</h1>
+<p style="text-align: center">
+    <img src="https://img.shields.io/badge/Windows-11%20%7C%202022%20%7C%202025-green" alt="Windows 11, Windows Server 2022, 2025">
+    <img src="https://img.shields.io/badge/Linux-Ubuntu-green" alt="Ubuntu">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="AGPL-3.0"></a>
+    <img src="https://img.shields.io/badge/Rust-1.101.0-orange" alt="Rust 1.101.0">
+</p>
 
-AWS Certificate Manager (ACM) のエクスポート可能なパブリック証明書を、Windows または Linux の Apache/nginx 向けに保存します。起動するたびに ACM と保存先の証明書のシリアル番号を比較し、変更がある場合やファイルが不足している場合に保存します。設定で有効にすると、保存後に Web サーバーの設定を検証し、サービスを再読み込みまたは再起動します。
+<p style="text-align: center">
+<a href="README.md">[English]</a> | <a href="README.ja.md">[Japanese]</a>
+</p>
 
-## 設定と実行
+Saves exportable public certificates from AWS Certificate Manager (ACM) for Apache/nginx on Windows or Linux.  
+Each time it runs, it compares the serial numbers of the certificates in ACM with those in the saved file and saves them if there are changes or if any files are missing.  
+If enabled in the configuration, it verifies the web server configuration after saving and reloads or restarts the service.
 
-[`examples/certpull.toml`](examples/certpull.toml) をコピーし、リージョン、ARN、保存先を環境に合わせて変更します。例の ARN はダミーです。
+## 1. Configuration and Execution
+------------------
+Copy [`examples/certpull.toml`](examples/certpull.toml) and update the region, SSL/TLS certificate ARN, and destination path to match your environment.
+The ARN in the example is a dummy value.
 
 ```toml
-region = "ap-northeast-1"
-certificate_arn = "arn:aws:acm:ap-northeast-1:000000000000:certificate/01234567-0123-0123-0123-0123456789ab"
-output_dir = "./certificates"
+region = “ap-northeast-1”
+certificate_arn = “arn:aws:acm:ap-northeast-1:000000000000:certificate/01234567-0123-0123-0123-0123456789ab”
+output_dir = “./certificates”
 
-# server_account = 'NT AUTHORITY\SYSTEM'
+# server_account = ‘NT AUTHORITY\SYSTEM’
 ```
 
-| 項目 | 環境変数 | 説明 |
+| Item | Environment Variable | Description |
 | --- | --- | --- |
-| `region` | `CERTPULL_REGION` | 必須。証明書がある AWS リージョン。 |
-| `certificate_arn` | `CERTPULL_CERTIFICATE_ARN` | 必須。エクスポート可能として発行した ACM パブリック証明書の ARN。 |
-| `output_dir` | `CERTPULL_OUTPUT_DIR` | 必須。PEM ファイルの保存先。相対パスは実行時の作業ディレクトリが基準なので、定期実行では絶対パスを推奨します。 |
-| `server_account` | `CERTPULL_SERVER_ACCOUNT` | Windows のみ、任意。Web サーバーが別アカウントで動く場合に指定します。省略時は `certpull` の実行アカウントだけに鍵の読み取りを許可します。 |
+| `region` | `CERTPULL_REGION` | **Required**. The AWS region where the certificate is located. |
+| `certificate_arn` | `CERTPULL_CERTIFICATE_ARN` | **Required**. The ARN of the ACM public certificate issued as exportable. |
+| `output_dir` | `CERTPULL_OUTPUT_DIR` | **Required**. The destination directory for saving PEM files. Since relative paths are based on the working directory at runtime, absolute paths are recommended for scheduled runs. |
+| `server_account` | `CERTPULL_SERVER_ACCOUNT` | Windows only, optional. Specify this if the web server runs under a different account. If omitted, only the account running `certpull` is permitted to read the key. |
 
-環境変数は TOML の同じ項目より優先されます。`[file_names]` を除き、設定値の前後の空白は取り除きます。AWS の認証情報は AWS SDK の標準認証チェーンから取得するため、TOML に書かないでください。
+Environment variables take precedence over corresponding entries in the TOML file. With the exception of `[file_names]`, leading and trailing spaces around configuration values are removed.  
+Do not include AWS credentials in the TOML file, as they are retrieved from the AWS SDK’s standard authentication chain.
 
-設定ファイルは UTF-8 で保存し、`--config` にファイル名を正確に指定してください。指定したファイルがない場合、拡張子を補って別のファイルを探すことはありません。未知の TOML キーや未知の `CERTPULL_` 環境変数がある場合は、その名前を表示して終了します。`[file_names]` に対する環境変数の指定は従来どおり無視します。
+If any unknown TOML keys or unknown `CERTPULL_` environment variables are encountered, the command will display their names and exit. As before, environment variable specifications for `[file_names]` are ignored.
 
-Windows では、サービスのプロパティの「ログオン」で実行アカウントを確認し、そのアカウントを `server_account` に指定してください。上の例は Web サーバーが LocalSystem で動く場合です。`NT SERVICE\Apache2.4` のようなサービス SID を指定する場合は、その SID がサービスプロセスのトークンに含まれる設定になっていることを確認してください。サービス名だけを指定してもアクセスは許可されません。
+#### Windows
+------------------
+On Windows, check the execution account under “Log On” in the service properties and specify that account as `server_account`. The example above assumes the web server runs as LocalSystem.  
+If you specify a service SID such as `NT SERVICE\Apache2.4`, ensure that the configuration allows that SID to be included in the service process token. Access will not be granted if you specify only the service name.
 
-指定した `server_account` を解決できない場合や、実行アカウントとして認められないグループを指定した場合は、ACM へ問い合わせず、理由を標準エラー出力へ出して終了します。
+If the specified `server_account` cannot be resolved, or if a group that is not recognized as a runtime account is specified, the process will exit with the reason printed to standard error output without querying ACM.
 
-Windows では、ACM が証明書を発行済みかつエクスポート可能と返した後、整合する現行の一式と既存バックアップの秘密鍵の ACL を確認します。`server_account` を追加・変更・削除すると、証明書が更新されていなくても、現在の設定に合わせて読み取り権限を付与・取り消しします。ACL の反映だけでは ACM からの再エクスポート、新しいバックアップの作成、サービス操作は行いません。すでに開いている鍵のハンドルや、設定変更で使わなくなった旧名の鍵には反映されません。
+On Windows, after ACM returns that the certificate has been issued and is exportable, the system checks the ACLs of the private key in the current set and existing backups to ensure they match.  
+When you add, modify, or delete a `server_account`, read permissions are granted or revoked to match the current configuration, even if the certificate has not been updated.
+Merely applying the ACL changes does not trigger re-export from ACM, the creation of new backups, or service operations. The changes are not applied to key handles that are already open or to keys with old names that are no longer used due to configuration changes.
 
-現行鍵とバックアップ鍵は独立して処理します。バックアップ側の処理に失敗して非ゼロで終了しても、現行鍵に反映できた権限は元に戻しません。
+### Output File Names
+----------- -------
 
-Windows では、公開済みのバックアップがなければ退避先から復旧し、バックアップ鍵の ACL を確認してから旧世代や作業用フォルダーを片付けます。片付けに失敗しても、反映済みの権限は元に戻しません。
-
-ACM のシリアル番号が変わった場合や、現行 PEM の不足・不整合、保存の中断で再保存が必要な場合は、更新確認時のバックアップ側の失敗を警告して再取得を続けます。保存時に必要な復旧・検証は省略しません。更新不要のときのバックアップ側の失敗と、現行鍵の読み取りや ACL 処理の失敗は、非ゼロで終了します。
-
-現行鍵の整合性確認や ACL 確認で鍵を開く際、共有違反が起きると最大4回再試行します。失敗時は対象の鍵、処理、エラー種別、取得できた OS エラーコードを記録します。実行を中止する場合は `error`、再取得を続ける場合は `warn` です。共有ロックが続く場合は鍵を開いているプログラムを確認し、ロックの解消後に再実行してください。
-
-```sh
-cargo build --release -p certpull
-certpull --config certpull.toml
-```
-
-`certpull` コマンドは、ビルドした `target/release/certpull`（Windows では `certpull.exe`）を `PATH` に置いて実行します。変更なし、または必要な処理がすべて成功した場合は終了コード `0`、失敗なら非ゼロを返します。
-
-### 出力ファイル名
-
-既定では `cert.pem`、`chain.pem`、`fullchain.pem`、`privkey.pem` を保存します。名前を変更するには、TOML に次のテーブルを追加します。省略した項目には既定名が使われます。環境変数での指定はできません。
+By default, the following files are saved: `cert.pem`, `chain.pem`, `fullchain.pem`, and `privkey.pem`. To rename them, add the following table to the TOML file. Omitted items will use their default names. These cannot be specified via environment variables.  
+The root certificate cannot be exported from AWS Certificate Manager via this specification.
 
 ```toml
 [file_names]
-cert = "server.crt"
-chain = "ca.crt"
-fullchain = "bundle.crt"
-privkey = "server.key"
+cert = “server.crt”
+chain = “ca.crt”
+fullchain = “bundle.crt”
+privkey = “server.key”
 ```
 
-`output_dir` 直下のファイル名だけを指定してください。パス、重複する名前、`backup` や `.certpull-` で始まる内部名は使えません。Windows では大文字小文字だけが異なる名前も重複とみなし、デバイス予約名を使えません。
+| Item | Environment Variable | Description |
+| --- | --- | --- |
+| `cert` | -| **Required**. The name of the server certificate file. |
+| `chain` | - | **Required**. The name of the intermediate certificate file. |
+| `fullchain` | - | **Required**. The name of the file containing both the server certificate and the intermediate certificate. |
+| `privkey` | - | **Required**. The name of the private key file. |
 
-`[file_names]` の値は、前後の空白を取り除かずに検証します。空文字や空白だけの名前は使えません。Windows では末尾が半角スペースまたはピリオドの名前も使えません。
+Specify only filenames located directly under the `output_dir` directory. Paths, duplicate names, and internal names starting with `backup` or `.certpull-` cannot be used. On Windows, names that differ only in uppercase/lowercase letters are also considered duplicates, and device-reserved names cannot be used.
 
-設定名のファイルが1つでもない場合、証明書と秘密鍵が対応しない場合、またはフルチェーンが証明書とチェーンの連結と一致しない場合は、シリアル番号が同じでも一式を保存し直します。使わなくなった旧名のファイルは自動で移動・削除しません。Web サーバーが新しいファイルを参照していることを確認してから、不要になった旧ファイル（特に秘密鍵）を手動で削除してください。
+Values in `[file_names]` are validated without removing leading or trailing spaces. Empty strings or names consisting solely of spaces cannot be used. On Windows, names ending with a half-width space or period also cannot be used.
 
-秘密鍵は暗号化されていません。保存先を信頼できないユーザーが書き換えられないようにしてください。Linux では鍵を `0600` で作成するため、鍵を読む Web サーバーと同じアカウントで `certpull` を実行してください。保存先のファイルシステムで `0600` 以下の権限を適用できない場合、鍵の内容を書き込む前にエラーで終了します。
+If there are no files with the specified names, if the certificate and private key do not match, or if the full chain does not match the certificate and chain concatenation, the set will be saved again even if the serial numbers are the same. Old files with names that are no longer in use are not automatically moved or deleted. Please verify that the web server is referencing the new files before manually deleting the old files that are no longer needed (especially the private keys).
 
-### ログ
+Private keys are not encrypted. Ensure that users who cannot be trusted cannot overwrite the storage location. On Linux, keys are created with permissions set to `0600`, so run `certpull` under the same account as the web server that reads the keys. If the file system where the keys are stored does not support permissions of `0600` or lower, the process will exit with an error before writing the key contents.
 
-既定では `info` 以上のログを標準エラー出力に出します。テキストファイルに残すには `--log` を指定するか、TOML のトップレベルに `log_file` を追加します。
+### Logs
+----------- -------
+
+By default, logs with a level of `info` or higher are written to standard error output. To save them to a text file, specify `--log` or add `log_file` at the top level of your TOML file.
 
 ```sh
 certpull --config certpull.toml --log ./certpull.log
 ```
 
 ```toml
-log_file = "./certpull.log"
-log_level = "warn"
+log_file = “./certpull.log”
+log_level = “warn”
 ```
 
-| 項目 | 環境変数 | 説明 |
+| Item | Environment Variable | Description |
 | --- | --- | --- |
-| `log_file` | `CERTPULL_LOG_FILE` | 任意。出力先のファイル。空または空白だけなら未指定として扱います。 |
-| `log_level` | `CERTPULL_LOG_LEVEL` | 任意。`error`、`warn`、`info`（既定）、`debug`、`trace` のいずれか。大文字小文字は区別せず、指定レベル以上のログを出します。 |
+| `log_file` | `CERTPULL_LOG_FILE` | Optional. The file to which output is written. If empty or contains only spaces, it is treated as unspecified. |
+| `log_level` | `CERTPULL_LOG_LEVEL` | Optional. Must be one of `error`, `warn`, `info` (default), `debug`, or `trace`. Case-insensitive; logs at or above the specified level are output. |
 
-- `debug`: 有効な設定、ACM の証明書の状態・エクスポート可否・シリアル番号、更新の要否、保存やサービス操作の進み具合を出力します。
-- `trace`: `debug` の内容に加え、ファイルごとの保存・バックアップ操作と Windows でのファイル操作の再試行を出力します。ログの初期化後に処理が失敗した場合は、呼び出し履歴 (stacktrace) も1回出力します。`RUST_BACKTRACE` の設定は不要です。履歴にはビルド環境のパス (ユーザー名を含む場合があります) が出ることがあります。ログが増えるため、調査時に使ってください。
+- `debug`: Outputs valid settings, the status of ACM certificates, exportability, serial numbers, renewal requirements, and the progress of saving and service operations.
+- `trace`: In addition to the content of `debug`, outputs file-specific save and backup operations, as well as retries of file operations on Windows. If processing fails after the log is initialized, a stack trace is output once. No `RUST_BACKTRACE` configuration is required. The stack trace may include the build environment path (which may contain the user name). Since this increases log volume, please use it only for troubleshooting.
 
-どちらのレベルでも AWS SDK などの外部ライブラリのログ、秘密鍵、passphrase、AWS 認証情報は出力しません。
+At either level, logs from external libraries such as the AWS SDK, private keys, passphrases, and AWS credentials are not output.
 
-Windows (MSVC) のリリースを `cargo build --release -p certpull` で作成して配布する場合は、`target/release/certpull.exe` と同じビルドの `target/release/certpull.pdb` を一緒に配布し、配置先でも同じディレクトリに置いてください。PDB は呼び出し履歴の関数名を解決するために使います。
+When creating and distributing a Windows (MSVC) release using `cargo build --release -p certpull`, distribute the `target/release/certpull.pdb` file from the same build as `target/release/certpull.exe`, and place it in the same directory at the deployment location. The PDB file is used to resolve function names in the call stack trace.
 
-出力先の優先順位は `--log`、`CERTPULL_LOG_FILE`、TOML の `log_file` の順です。相対パスは設定ファイルの場所ではなく、起動時の作業ディレクトリが基準です。
+The output destination priority is `--log`, `CERTPULL_LOG_FILE`, and the `log_file` in the TOML configuration file, in that order. Relative paths are based on the working directory at startup, not the location of the configuration file.
 
-各行の先頭の日時は、実行環境のローカルタイムゾーンの時刻で、UTC からのオフセットを付けた RFC 3339 形式です。標準エラー出力とログファイルのどちらも同じです。
+The date and time at the beginning of each line are in RFC 3339 format, representing the local time zone of the execution environment with an offset from UTC. This applies to both standard error output and log files.
 
 ```text
-2026-12-13T10:02:03.123456+09:00  INFO 証明書一式を保存しました
+2026-12-13T10:02:03.123456+09:00  INFO Certificate set saved
 ```
 
-ローカルタイムゾーンのオフセットを取得できない場合や、オフセットに秒が含まれて RFC 3339 で表せない場合は、UTC の時刻を末尾 `Z` 付き (例: `2026-12-13T01:02:03.123456Z`) で出力します。ローカルタイムゾーンが UTC の環境も、オフセット 0 の表記として `Z` になります。オフセットは起動時に一度だけ取得するため、実行中に夏時間が切り替わっても、その実行の間は変わりません。以前のバージョンは常に UTC (`Z`) だったので、日時を機械的に解析している場合は、オフセット付きの形式を読めるか確認してください。
+If the local time zone offset cannot be obtained, or if the offset includes seconds and cannot be represented in RFC 3339, the UTC time is output with a trailing `Z` (e.g., `2026-12-13T01:02:03.123456Z`). In environments where the local time zone is UTC, `Z` is used to denote an offset of 0. Since the offset is retrieved only once at startup, it remains unchanged for the duration of the execution even if daylight saving time changes during that time. Previous versions always used UTC (`Z`), so if you are parsing dates and times programmatically, please verify that you can read the format with the offset.
 
-ファイルを指定すると、実行中のログはそのファイルだけに追記します。引数や設定に誤りがある場合や、ログファイルを開けない場合は、証明書の確認を始める前に標準エラー出力へ理由を出し、非ゼロで終了します。ログファイルへの書き込みに失敗しても、後続のログは同じファイルへの書き込みを試みます。終了時には書き込み障害の理由だけを標準エラー出力へ出し、非ゼロで終了します。ログの出力先は切り替えず、保存済みの証明書も元に戻しません。
+If a file is specified, the execution log will be appended only to that file. If there are errors in the arguments or settings, or if the log file cannot be opened, the tool will output the reason to standard error before beginning certificate verification and exit with a non-zero status. Even if writing to the log file fails, subsequent logs will attempt to write to the same file. Upon termination, only the reason for the write failure will be output to standard error, and the tool will exit with a non-zero status. The log destination will not be changed, and saved certificates will not be reverted.
 
-親ディレクトリは作成しません。証明書の保存先とは別の場所に用意し、実行アカウントが書き込めるようにしてください。ログの権限は OS の既定に従うため、運用側で umask や ACL を管理します。ツールはローテーション、サイズ制限、古いログの削除をしません。必要なら外部ツールで管理してください。
+The parent directory will not be created. Prepare a location separate from the certificate storage directory and ensure the executing account has write permission. Since log permissions follow the OS defaults, the operations team must manage umask and ACLs. The tool does not perform rotation, size limits, or deletion of old logs. If necessary, manage these using external tools.
 
-### 更新前のバックアップ
+### Applying Changes to the Web Server After Saving
+------------------
 
-現行の4ファイルがそろっていれば、ACM から新しい証明書一式を取得した後、置き換える前に `output_dir/backup/` へ保存します。通常は直前の1世代だけが残ります。初回保存や変更がないときはバックアップを作りません。バックアップにも暗号化されていない秘密鍵が含まれ、現行の鍵と同じ権限で保護されます。
-
-バックアップには作成時の設定名を使います。現行の PEM が欠けているか、内容が整合しない場合は、新しいバックアップを作らず、既存のバックアップを残して更新します。読み取りエラーや不正なファイル種別などでバックアップを作成・公開できない場合は、現行の PEM を変更せず非ゼロで終了します。
-
-新しいバックアップを公開できていて、退避した旧世代の削除だけに失敗した場合は、警告を出して更新を続けます。この場合やバックアップの入れ替えが中断した場合は、旧世代のファイルが `.certpull-backup-previous/` に残ることがあります。次の証明書更新時（Windows は更新確認時）に復旧や片付けを行うため、このディレクトリや `.certpull-backup-staging/` を手動で変更しないでください。同じ保存先に対して `certpull` を同時に実行しないでください。
-
-「保存中」の印が残っていても、現行の4ファイルがそろっていて整合する場合は、同じファイル名とシリアル番号のバックアップがすでにあるときを除き、置き換え前にバックアップします。ファイルが新旧混在している可能性があるため、手動で Web サーバーに反映する場合も、一式の保存が成功してから行ってください。
-
-強制終了で保存先直下に残った保存用の一時ファイルは、次回の更新確認で削除します。証明書が変更されていない場合も削除します。Windows では、一時ファイルや保存中の印の削除が共有ロックで妨げられた場合、短い間隔で最大4回再試行します。それでも削除できない場合はエラーを報告し、処理を中止します。
-
-### 保存後に Web サーバーへ反映する
-
-既定では保存だけを行います。有効にするには `[web_server]` を追加してください。次は Linux の nginx の例です。
+By default, the tool only saves the changes. To enable this, add `[web_server]`. The following is an example for nginx on Linux.
 
 ```toml
 [web_server]
-kind = "nginx"
-service = "nginx.service"
-# action = "reload"
-# binary = "/usr/sbin/nginx"
+kind = “nginx”
+service = “nginx.service”
+# action = “reload”
+# binary = “/usr/sbin/nginx”
 ```
 
-| 項目 | 環境変数 | 説明 |
+| Item | Environment Variable | Description |
 | --- | --- | --- |
-| `web_server.kind` | `CERTPULL_WEB_SERVER__KIND` | 必須。`nginx` または `apache`。 |
-| `web_server.service` | `CERTPULL_WEB_SERVER__SERVICE` | 必須。Linux の systemd サービス名、または Windows の内部サービス名（表示名ではない）。 |
-| `web_server.action` | `CERTPULL_WEB_SERVER__ACTION` | Linux は `reload`（既定）または `restart`。Windows は `restart` のみ。 |
-| `web_server.binary` | `CERTPULL_WEB_SERVER__BINARY` | 設定検証用の実行ファイル。Linux で省略すると `PATH` から `nginx` または `apachectl` を探します。Windows は `nginx.exe` または `httpd.exe` への絶対パスが必要です。 |
+| `web_server.kind` | `CERTPULL_WEB_SERVER__KIND` | **Required**. `nginx` or `apache`. |
+| `web_server.service` | `CERTPULL_WEB_SERVER__SERVICE` | **Required**. The systemd service name on Linux, or the internal service name on Windows (not the display name). |
+| `web_server.action` | `CERTPULL_WEB_SERVER__ACTION` | On Linux, `reload` (default) or `restart`. On Windows, `restart` only. |
+| `web_server.binary` | `CERTPULL_WEB_SERVER__BINARY` | Executable file for configuration validation. If omitted on Linux, it will search for `nginx` or `apachectl` in the `PATH`. On Windows, an absolute path to `nginx.exe` or `httpd.exe` is required. |
 
-Web サーバーが実際に使う設定で、証明書と鍵が `output_dir` 内の PEM を参照することを確認してください。検証は Linux では `nginx -t` または `apachectl configtest`、Windows では `nginx.exe -t` または `httpd.exe -t` です。Windows の nginx の検証は実行ファイルの親ディレクトリで行います。標準とは異なる設定ファイルを使うサービスでは、この検証コマンドが同じ設定を読むことを事前に確認してください。
+Verify that the configuration actually used by the web server references the PEM files in `output_dir` for the certificate and key. On Linux, run `nginx -t` or `apachectl configtest`; on Windows, run `nginx.exe -t` or `httpd.exe -t`. On Windows, verify Nginx in the parent directory of the executable file. For services that use a configuration file different from the standard one, verify in advance that this validation command reads the correct configuration.
 
-設定検証を実行できることと、サービスを操作できることは別の条件です。定期実行を有効にする前に、実際に使うアカウントと権限で設定検証コマンドが成功することを確認してください。検証には、設定や PEM の読み取りに加え、サーバーによってはログや PID ファイルの場所へのアクセスも必要です。
+Being able to run configuration validation and being able to operate the service are two separate requirements. Before enabling scheduled execution, verify that the configuration validation command succeeds using the actual account and permissions that will be used. In addition to reading the configuration and PEM files, validation may also require access to log files and PID files, depending on the server.
 
-Linux では対象のシステムサービスを `systemctl` で非対話的に操作できる権限、Windows では状態照会・停止・開始の権限が必要です。権限を委譲する場合は対象サービスと必要な操作に絞ってください。Windows の nginx は、あらかじめ Windows サービスとして登録する必要があります。設定ファイル、環境、検証用実行ファイル、Linux の `PATH` は、信頼できないユーザーが変更できないようにしてください。
+On Linux, you need permissions to manage the target system service non-interactively using `systemctl`; on Windows, you need permissions to query the status, stop, and start the service. If delegating permissions, limit them to the target service and the necessary operations. On Windows, Nginx must be registered as a Windows service in advance. Ensure that configuration files, the environment, the verification executable, and the Linux `PATH` cannot be modified by untrusted users.
 
-設定検証の期限は 30 秒、サービス操作の通常の期限は 120 秒です。Windows で停止要求を送った後に 120 秒を超えた場合は、起動に向けて最大 30 秒だけ処理を続けます。起動できても終了コードは非ゼロです。
+The time limit for configuration verification is 30 seconds; the standard time limit for service operations is 120 seconds. If more than 120 seconds elapse after a stop request is sent on Windows, processing will continue for up to 30 seconds to attempt a restart. Even if the service starts successfully, the exit code will be non-zero.
 
-検証やサービス操作が失敗しても、保存済みの PEM は元に戻しません。次回にシリアル番号が一致すれば終了コード `0` になり、自動では再試行しません。スケジューラで失敗した実行を通知するようにし、原因を直したら設定を手動で検証してからサービスを操作してください。たとえば Linux の nginx なら `nginx -t` の後に `systemctl reload nginx.service`、Windows なら対象サービスを確認してから `Restart-Service -Name 'Apache2.4'` を実行します。停止済みの Windows サービスは `Start-Service` で起動してください。検証コマンドの出力は `certpull` のログには含まれません。
+Even if verification or service operations fail, saved PEM files will not be reverted. If the serial number matches on the next attempt, the exit code will be `0`, and the system will not automatically retry. Configure the scheduler to notify you of failed executions; once you have corrected the cause, manually verify the configuration before performing service operations. For example, for nginx on Linux, run `nginx -t` followed by `systemctl reload nginx.service`; on Windows, verify the target service and then run `Restart-Service -Name ‘Apache2.4’`. To start a stopped Windows service, use `Start-Service`. The output of the verification command is not included in the `certpull` log.
 
-通常は PEM を残したまま手動で復旧してください。どうしても ACM から取得し直す必要がある場合は、メンテナンス時間帯に定期実行を止め、現行の一式を保護された場所に控えてください。その後、`output_dir` にある `[file_names].cert` で指定した証明書ファイル（省略時は `cert.pem`）を保存先の外に退避し、同じ設定で `certpull` を再実行します。設定された4ファイルのうち1つでも欠けていれば、シリアル番号が同じでも一式を取得し直します。保存が成功するまで退避したファイルは保存先にない状態になり、`ExportCertificate` の呼び出しも増えます。
+Normally, you should manually restore the system while retaining the PEM file. If you absolutely must re-obtain the certificates from ACM, pause the scheduled task during maintenance hours and back up the current set to a secure location. Afterward, move the certificate files specified by `[file_names].cert` in `output_dir` (default: `cert.pem`) out of the destination directory, and rerun `certpull` with the same configuration. If even one of the four configured files is missing, the entire set will be reacquired even if the serial numbers match. The moved files will remain outside the destination directory until the save is successful, and the number of `ExportCertificate` calls will increase.
 
-Windows では、対象サービスに依存する別のサービスが実行中だと、`certpull` の停止要求は OS エラー `1051` で失敗します。`certpull` は依存サービスを停止しません。`Get-Service -Name 'Apache2.4' -DependentServices` で影響範囲を確認し、メンテナンス時間帯に依存サービスを先に停止するか、影響を確認したうえで `Restart-Service -Name 'Apache2.4' -Force` を使って手動で復旧してください。作業後は対象サービスと依存サービスの状態を確認してください。
+On Windows, if another service dependent on the target service is running, the request to stop `certpull` will fail with OS error `1051`. `certpull` does not stop dependent services. Use `Get-Service -Name ‘Apache2.4’ -DependentServices` to verify the scope of impact. Either stop the dependent services first during a maintenance window, or, after assessing the impact, manually restore them using `Restart-Service -Name ‘Apache2.4’ -Force`. After completing the task, verify the status of the target service and its dependent services.
 
-## IAM の最小権限
+### IAM Least Privilege
+------------------
 
-`certpull` が使う専用の IAM ユーザーを作成し、次の許可ポリシーを設定します。`Resource` のダミー ARN を、`certificate_arn`（環境変数で上書きする場合は `CERTPULL_CERTIFICATE_ARN`）に指定した証明書の ARN に置き換えてください。
+Create a dedicated IAM user for `certpull` and configure the following permission policy. Replace the dummy `Resource` ARN with the ARN of the certificate specified in `certificate_arn` (or `CERTPULL_CERTIFICATE_ARN` if overridden by an environment variable).
 
 ```json
 {
-  "Version": "2012-10-17",
-  "Statement": [
+  “Version”: “2012-10-17”,
+  “Statement”: [
     {
-      "Effect": "Allow",
-      "Action": [
-        "acm:DescribeCertificate",
-        "acm:ExportCertificate"
+      “Effect”: “Allow”,
+      “Action”: [
+        “acm:DescribeCertificate”,
+        “acm:ExportCertificate”
       ],
-      "Resource": "arn:aws:acm:ap-northeast-1:000000000000:certificate/01234567-0123-0123-0123-0123456789ab"
+      “Resource”: “arn:aws:acm:ap-northeast-1:000000000000:certificate/01234567-0123-0123-0123-0123456789ab”
     }
   ]
 }
 ```
 
-`DescribeCertificate` は証明書の状態とシリアル番号の確認に、`ExportCertificate` は初回保存と更新時の取得に使います。どちらも[証明書 ARN で制限できます](https://docs.aws.amazon.com/service-authorization/latest/reference/list_acm.html#list_acm-resource-certificate)。
+`DescribeCertificate` is used to check the certificate’s status and serial number, while `ExportCertificate` is used to save the certificate for the first time and to retrieve it during updates. Both can be [restricted by certificate ARN](https://docs.aws.amazon.com/service-authorization/latest/reference/list_acm.html#list_acm-resource-certificate).
 
-### オンプレミスでの AWS 認証情報
+### AWS Credentials on the Server
+------------------
 
-`certpull` は AWS SDK の標準認証チェーンを使います。認証情報を TOML やコマンドライン引数に書かず、`certpull` を実行する OS アカウントから AWS CLI の認証情報を利用できるようにします。認証情報を設定したり確認したりする際は、秘密アクセスキーやセッショントークンを画面共有、ログ、シェル履歴に残さないでください。
+`certpull` uses the standard AWS SDK authentication chain. Instead of specifying credentials in TOML or as command-line arguments, it allows the AWS CLI credentials from the OS account running `certpull` to be used. When configuring or verifying credentials, do not leave secret access keys or session tokens in screen shares, logs, or shell history.
 
-無人運用では、組織で利用可能なら IAM Roles Anywhere などの自動更新できる一時認証情報を優先してください。IAM Identity Center のプロファイルは `aws sso login` が必要で、ログインセッションには期限があります。長期アクセスキーを使う必要がある場合は、専用の IAM 主体に前述の対象証明書 ARN だけのポリシーを付け、他用途と共有せず定期的にローテーションしてください。
+For unattended operations, prioritize automatically renewing temporary credentials—such as IAM Roles Anywhere—if available in your organization. IAM Identity Center profiles require `aws sso login`, and login sessions have an expiration time. If you must use a long-term access key, attach a policy containing only the applicable certificate ARN mentioned above to a dedicated IAM principal, do not share it with other purposes, and rotate it regularly.
 
 #### Linux
 
-AWS CLI v2 をインストールし、`certpull` の実行アカウントでプロファイルを作成します。IAM Identity Center を使う場合は次を実行し、組織から提供された SSO URL、SSO リージョン、アカウント、ロールを入力します。
+Install AWS CLI v2 and create a profile in the account that will run `certpull`. If using IAM Identity Center, run the following commands and enter the SSO URL, SSO region, account, and role provided by your organization.
 
 ```sh
 aws configure sso --profile certpull
 aws sso login --profile certpull
 ```
 
-長期 IAM ユーザーのキーを使う場合は、同じ実行アカウントで次を実行します。プロンプトにキーを入力し、認証情報をコマンドの引数として渡さないでください。
+If you are using keys from a long-term IAM user, run the following in the same execution account. Enter the key when prompted; do not pass the credentials as command arguments.
 
 ```sh
 aws configure --profile certpull
 ```
 
-CLI の既定の保存先は `$HOME/.aws/config` と `$HOME/.aws/credentials` です。`config` にはリージョンなどが、`credentials` には長期キーまたは一時キーが保存されます。後者が存在する場合は特に、実行アカウントだけが読めるようにします。
+The default storage locations for the CLI are `$HOME/.aws/config` and `$HOME/.aws/credentials`. The `config` file stores region settings and other information, while the `credentials` file stores the long-term key or temporary key. Especially if the latter exists, ensure that only the execution account can read it.
 
 ```sh
-install -d -m 0700 "$HOME/.aws"
-chmod 0600 "$HOME/.aws/config"
-if [ -e "$HOME/.aws/credentials" ]; then
-    chmod 0600 "$HOME/.aws/credentials"
+install -d -m 0700 “$HOME/.aws”
+chmod 0600 “$HOME/.aws/config”
+if [ -e “$HOME/.aws/credentials” ]; then
+    chmod 0600 “$HOME/.aws/credentials”
 fi
 ```
 
-IAM Identity Center を使う場合は SSO キャッシュも同じユーザーのホームディレクトリに保存されます。ホームディレクトリと `$HOME/.aws` を他のユーザーから保護してください。systemd サービスでは `User=` と `HOME` が対話シェルと異なることがあるため、そのサービス実行アカウントのホームにプロファイルを用意し、ユニットの環境に `AWS_PROFILE=certpull` を設定します。長期キーを root のプロファイルに置く場合も、同様に root のみが読める状態にしてください。
+When using IAM Identity Center, the SSO cache is also stored in the same user’s home directory. Ensure that the home directory and `$HOME/.aws` are protected from other users. Since the `User=` and `HOME` settings for systemd services may differ from those in an interactive shell, place the profile in the home directory of the service’s execution account and set `AWS_PROFILE=certpull` in the unit’s environment. If you place long-term keys in the root profile, ensure that only root can read them.
 
 #### Windows
 
-AWS CLI v2 をインストールし、タスクに設定するものと同じ Windows アカウントで PowerShell を起動してプロファイルを作成します。IAM Identity Center の場合:
+Install AWS CLI v2, launch PowerShell using the same Windows account you’ll use for the task, and create a profile. For IAM Identity Center:
 
 ```powershell
 aws configure sso --profile certpull
 aws sso login --profile certpull
 ```
 
-長期 IAM ユーザーのキーを使う場合:
+If using a long-term IAM user’s keys:
 
 ```powershell
 aws configure --profile certpull
 ```
 
-CLI の既定の保存先は `$HOME\.aws\config` と `$HOME\.aws\credentials` です。IAM Identity Center のキャッシュもユーザーのプロファイル配下に保存されます。Windows の ACL で `.aws` ディレクトリとその中のファイルを、タスク実行アカウントと管理者だけが読み取れるようにしてください。サービスアカウントや `SYSTEM` でタスクを実行する場合、対話ユーザーのプロファイルは通常使われません。タスク実行アカウントのプロファイルと認証キャッシュを設定し、タスクが使う環境で確認してください。
+The default storage locations for the CLI are `$HOME\.aws\config` and `$HOME\.aws\credentials`. The IAM Identity Center cache is also stored under the user’s profile. Use Windows ACLs to ensure that only the task execution account and administrators can read the `.aws` directory and its contents. When running tasks using a service account or `SYSTEM`, the interactive user’s profile is not typically used. Configure the task execution account’s profile and authentication cache, and verify them in the environment where the task will run.
 
-#### 認証主体と実行確認
+#### Verifying the Authentication Entity and Execution
+------------------
 
-タスクまたはサービスの実行アカウントで、実際の定期実行と同じ環境・ホームディレクトリ・プロファイルを使って次を実行します。表示された `Account` と `Arn` が意図した AWS アカウントおよび IAM ユーザー/ロールであることを確認してください。
+Using the task or service’s execution account, and the same environment, home directory, and profile as the actual scheduled execution, run the following commands. Verify that the displayed `Account` and `Arn` correspond to the intended AWS account and IAM user/role.
 
 ```sh
 AWS_PROFILE=certpull aws sts get-caller-identity
@@ -232,88 +238,135 @@ AWS_PROFILE=certpull aws configure list --profile certpull
 AWS_PROFILE=certpull certpull --config /etc/certpull/certpull.toml
 ```
 
-Windows PowerShell では:
+In Windows PowerShell:
 
 ```powershell
-$env:AWS_PROFILE = 'certpull'
+$env:AWS_PROFILE = ‘certpull’
 aws sts get-caller-identity
 aws configure list --profile certpull
-certpull --config 'C:\ProgramData\certpull\certpull.toml'
+certpull --config ‘C:\ProgramData\certpull\certpull.toml’
 ```
 
-`get-caller-identity` は現在使われる認証主体の確認です。`configure list` は認証情報の取得元も示しますが、キー値は表示しないようマスクされます。環境変数で認証情報が設定されているとプロファイルより優先され、別の主体になることがあります。必要なら `aws configure list` で取得元を確認し、意図しない `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_SESSION_TOKEN` などをタスク環境から取り除いてください。これらの確認は ACM 権限の確認ではないため、最後に同じ実行環境で `certpull` を実行してください。
+`get-caller-identity` checks the currently used identity. `configure list` also shows the source of the credentials, but the key values are masked so they are not displayed. If credentials are set via environment variables, they take precedence over the profile and may result in a different identity. If necessary, use `aws configure list` to verify the source, and remove any unintended `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, etc., from the task environment. Since these checks do not verify ACM permissions, be sure to run `certpull` in the same execution environment at the end.
 
-## 毎日の実行
+### Build Instructions
+------ ------------
+This assumes you have a basic Rust build environment installed.
+Build as follows:
+```sh
+cargo build --release -p certpull
+```
+To run the `certpull` command, place the built `target/release/certpull` (or `certpull.exe` on Windows) in your `PATH`.
 
-スケジューラを実行するアカウントで、AWS SDK の標準認証チェーンが使えるようにしておきます。対話シェルで設定した環境変数が定期実行にも引き継がれるとは限りません。設定ファイルの `output_dir` には絶対パスを指定してください。
+If you are creating and distributing a Windows (MSVC) release using `cargo build --release -p certpull`, distribute the `target/release/certpull.pdb` file from the same build as `target/release/certpull.exe`, and place it in the same directory at the deployment location. The PDB file is used to resolve function names in the call stack.
 
-ログをファイルに残す場合は、`log_file` に絶対パスを設定してください。同梱の systemd ユニットや Windows のタスク登録コマンドを変更する必要はありません。設定やログ初期化の失敗は標準エラー出力に出るので、ログファイルだけでなくスケジューラ側でも失敗の終了コードを監視してください。
+### Execution
+------------------
+The current key and the backup key are processed independently. Even if the backup key processing fails and exits with a non-zero status, any permissions successfully applied to the current key will not be reverted.
+
+On Windows, if there is no published backup, the system will restore from the backup location, verify the backup key’s ACL, and then clean up the legacy and working folders. Even if cleanup fails, permissions that have already been applied will not be reverted.
+
+If the ACM serial number changes, or if the current PEM file is missing or inconsistent, or if resaving is required due to an interruption in the saving process, the system will issue a warning regarding a failure on the backup side during the update verification and continue with the reacquisition. The restoration and verification steps required during saving will not be omitted. Failures on the backup side when no update is required, as well as failures when reading the current key or processing the ACL, will result in a non-zero exit code.
+
+When opening a key to verify its integrity or check the ACL, the program will retry up to four times if a sharing violation occurs. Upon failure, it logs the target key, the operation, the error type, and any OS error codes that were obtained. Use `error` to abort execution, or `warn` to continue retrying. If the sharing lock persists, identify the program that has the key open and re-run the command after the lock is released.
+
+
+Save the configuration file in UTF-8 and specify the exact filename with the `--config` option.
+If the specified file does not exist, the program will not search for another file by appending the file extension.
+Execute the command as follows:
+
+```sh
+certpull --config certpull.toml
+```
+If there are no changes or all required operations succeed, an exit code of `0` is returned; otherwise, a non-zero value is returned.
+
+### Backup Before Update
+------------------
+
+If all four current files are present, after obtaining the new certificate set from ACM, save them to `output_dir/backup/` before replacing them. Typically, only the most recent generation is retained. A backup is not created for the initial save or when no changes have been made. The backup also contains an unencrypted private key, which is protected with the same permissions as the current key.
+
+The backup uses the configuration name from the time it was created. If the current PEM file is missing or its contents are inconsistent, a new backup will not be created; instead, the existing backup will be retained and the update will proceed. If the backup cannot be created or published due to a read error or an invalid file type, the current PEM file will remain unchanged and the process will exit with a non-zero status code.
+
+If a new backup has been successfully published but the deletion of the archived previous generation fails, a warning is issued and the update continues. In this case, or if the backup replacement is interrupted, files from the previous generation may remain in `.certpull-backup-previous/`. Do not manually modify this directory or `.certpull-backup-staging/`, as restoration and cleanup will be performed during the next certificate update (or when Windows checks for updates). Do not run `certpull` simultaneously for the same destination.
+
+Even if the “Saving…” indicator remains, if the current set of four files is complete and consistent, the system will back them up before replacing them—unless a backup with the same filenames and serial numbers already exists. Since there may be a mix of old and new files, even when applying changes manually to the web server, please wait until the entire set has been successfully saved.
+
+Temporary backup files left in the root directory of the destination folder due to a forced termination will be deleted during the next update check. They will also be deleted if the certificates have not changed. On Windows, if the deletion of temporary files or the “Saving…” indicator is prevented by a share lock, the system will retry up to four times at short intervals. If deletion is still not possible, an error will be reported and the process will be terminated.
+
+## 2. Daily Execution
+------------------
+
+Ensure that the standard AWS SDK authentication chain is available for the account used to run the scheduler. Environment variables set in an interactive shell may not be carried over to scheduled executions. Specify an absolute path for `output_dir` in the configuration file.
+
+If you want to save logs to a file, set an absolute path for `log_file`. There is no need to modify the included systemd unit or the Windows task registration command. Since configuration and log initialization failures are output to standard error, monitor the failure exit code not only in the log file but also on the scheduler side.
 
 ### Linux: systemd timer
+------------------
 
-#### 証明書の保存のみ: ユーザー単位
+#### Certificate Storage Only: Per User
 
-[`certpull.service`](examples/systemd/certpull.service) と [`certpull.timer`](examples/systemd/certpull.timer) は、`web_server` を設定せずに、ユーザー単位で毎日午前3時（ホストのローカル時刻）に起動する例です。`certpull` を `/usr/local/bin/certpull` に、編集した TOML を `$HOME/.config/certpull/certpull.toml` に配置します。別の場所に置く場合は `certpull.service` の `ExecStart` を変更してください。
+[`certpull.service`](examples/systemd/certpull.service) and [`certpull.timer`](examples/systemd/certpull.timer) are examples that run daily at 3:00 AM (host local time) on a per-user basis, without configuring `web_server`. Place `certpull` in `/usr/local/bin/certpull` and the edited TOML file in `$HOME/.config/certpull/certpull.toml`. If you place them elsewhere, modify the `ExecStart` in `certpull.service`.
 
-リポジトリのルートで、実行アカウントとして次のコマンドを実行します。
+At the repository root, run the following command as the execution account:
 
 ```sh
 unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-install -d "$unit_dir"
-install -m 0644 examples/systemd/certpull.service examples/systemd/certpull.timer "$unit_dir/"
-systemctl --user enable "$unit_dir/certpull.timer"
+install -d “$unit_dir”
+install -m 0644 examples/systemd/certpull.service examples/systemd/certpull.timer “$unit_dir/”
+systemctl --user enable “$unit_dir/certpull.timer”
 systemctl --user is-enabled certpull.timer
 ```
 
-起動時刻を確認してから `systemctl --user start certpull.timer` でタイマーを開始します。`Persistent=true` のため、タイマーを再開したときに前回の予定時刻を過ぎていれば、すぐに実行されることがあります。ログは `journalctl --user -u certpull.service` で確認できます。ログアウト中もタイマーを動かす場合は、管理者に実行アカウントの linger 設定を確認してください。
+Check the start time, then start the timer with `systemctl --user start certpull.timer`. Because `Persistent=true`, if the timer is restarted after the previous scheduled time has passed, it may run immediately. You can view the logs using `journalctl --user -u certpull.service`. If you want the timer to run even while logged out, ask your administrator to check the `linger` setting for the execution account.
 
-起動直後にネットワークが使えない場合などに備え、失敗時は5分後に再試行します。systemd の起動制限は30分間に3回で、最初の起動も含みます。この設定には systemd 244 以降が必要です。
+In case the network is unavailable immediately after startup, the process will retry after 5 minutes if it fails. The systemd startup limit is 3 attempts within 30 minutes, including the initial startup. This configuration requires systemd 244 or later.
 
-#### Web サーバーへの反映も行う: システム単位
+#### Apply Changes to the Web Server: System-Wide
 
-[`system/certpull.service`](examples/systemd/system/certpull.service) と [`system/certpull.timer`](examples/systemd/system/certpull.timer) は、root で毎日午前3時に起動する例です。root が管理する `/usr/local/bin/certpull` と `/etc/certpull/certpull.toml` を使います。TOML には `[web_server]` と絶対パスの `output_dir` を設定し、所有者を root、権限を `0600` にします。`web_server.binary` を指定する場合は、root が管理する実行ファイルへの絶対パスを使ってください。
+[`system/certpull.service`](examples/systemd/system/certpull.service) and [`system/certpull.timer`](examples/systemd/system/certpull.timer) are examples that run as root every day at 3:00 AM. They use `/usr/local/bin/certpull` and `/etc/certpull/certpull.toml`, which are managed by root. In the TOML file, configure `[web_server]` and set `output_dir` to an absolute path; set the owner to root and the permissions to `0600`. If you specify `web_server.binary`, use the absolute path to the executable file managed by root.
 
-切り替える場合は、先に元の実行アカウントで `systemctl --user disable --now certpull.timer` を実行し、ユーザー単位の `certpull.service` が実行中でないことを確認します。両方のタイマーを同時に有効にしないでください。
+To switch, first run `systemctl --user disable --now certpull.timer` under the original user account to ensure that the user-specific `certpull.service` is not running. Do not enable both timers simultaneously.
 
 ```sh
-# 編集済みの certpull.toml を新規に配置する場合
+# To place a new, edited `certpull.toml` file
 sudo install -d -m 0755 -o root -g root /etc/certpull
 sudo install -m 0600 -o root -g root certpull.toml /etc/certpull/certpull.toml
 
-# リポジトリのルートから、システム単位の例を配置する
+# From the repository root, place the system-wide examples
 sudo install -m 0644 -o root -g root examples/systemd/system/certpull.service examples/systemd/system/certpull.timer /etc/systemd/system/
 sudo systemctl daemon-reload
 ```
 
-有効化する前に、root で設定検証が成功し、システムサービスの実行環境から AWS に認証でき、保存先に書き込めることを確認してください。Web サーバー側では保存された PEM を読めることも確認します。準備ができたら `sudo systemctl enable certpull.timer` で有効にし、`sudo systemctl start certpull.timer` で開始します。こちらも `Persistent=true` のため、開始直後に実行されることがあります。結果は `sudo journalctl -u certpull.service` で確認します。
+Before enabling the service, verify as root that the configuration checks succeed, that the system service can authenticate with AWS, and that it can write to the storage location. Also verify that the web server can read the stored PEM file. Once ready, enable the service with `sudo systemctl enable certpull.timer` and start it with `sudo systemctl start certpull.timer`. Since this service also has `Persistent=true`, it may run immediately after startup. Check the results with `sudo journalctl -u certpull.service`.
 
-### Windows: タスク スケジューラ
+### Windows: Task Scheduler
+------------------
 
-初回配置では、TOML をコピーする**前に**、管理者として開いた PowerShell 7 で `.\examples\windows\initialize-certpull-directory.ps1` を実行します。このスクリプトは `C:\ProgramData\certpull` を親からの継承を切った ACL で作成し、SYSTEM と Administrators だけにフルコントロールを許可します。公開証明書でも、読み取り用に開いたままにすると更新を妨げることがあるため、一般ユーザーには読み取りも許可しません。
+During the initial deployment, **before** copying the TOML file, run `.\examples\windows\initialize-certpull-directory.ps1` in PowerShell 7 opened as an administrator. This script creates `C:\ProgramData\certpull` with an ACL that breaks inheritance from the parent directory and grants full control only to SYSTEM and Administrators. Even for public certificates, leaving them open for reading can sometimes prevent updates, so read access is not granted to regular users.
 
-既にフォルダーがある場合、スクリプトは変更せずに停止します。既存の設定や PEM をそのまま信頼せず、管理者が所有者、ACL、リンクの有無、内容を確認してください。信頼できない場合は既存のタスクを無効にし、未確認のフォルダーを再利用せず、保護した新しい場所に信頼できる設定から配置し直してください。
+If the folder already exists, the script will stop without making any changes. Do not blindly trust existing configurations or PEM files; an administrator must verify the owner, ACLs, presence of links, and contents. If they cannot be trusted, disable existing tasks, do not reuse the unverified folder, and redeploy from trusted configurations to a new, protected location.
 
-管理者として、保護したフォルダーに [`examples/windows/certpull.toml`](examples/windows/certpull.toml) を `certpull.toml` としてコピーし、リージョン、ARN、保存先を編集します。既定の場所から登録するには、TOML の所有者も SYSTEM または Administrators である必要があります。`certpull.exe` の既定の配置先は `C:\Program Files\certpull\certpull.exe` です。
+As an administrator, copy [`examples/windows/certpull.toml`](examples/windows/certpull.toml) to the protected folder as `certpull.toml`, and edit the region, ARN, and storage location. To register from the default location, the TOML file must also be owned by SYSTEM or Administrators. The default location for `certpull.exe` is `C:\Program Files\certpull\certpull.exe`.
 
-管理者が保存先（既定は `certificates`）を作成し、必要なアカウントにだけ次の権限を追加します。保存先を変更する場合も、親フォルダーを含めて一般ユーザーが読み取りや差し替えをできないことを確認します。
+An administrator should create the storage location (the default is `certificates`) and grant the following permissions only to the necessary accounts. If you change the storage location, ensure that regular users cannot read or replace files in the parent folder or the storage location itself.
 
-- `Limited` のタスク実行アカウントには、親フォルダー（このフォルダーのみ）と TOML に「読み取りと実行」、保存先とその配下に「変更」を許可します。ログを使う場合はログの書き込み権限も別途設定します。
-- 別の Web サーバー実行アカウントには、親フォルダーの通過と、保存先および公開 PEM の読み取りを許可します。更新後の公開 PEM にも継承されるよう、保存先で「このフォルダーとファイルのみ」に「読み取りと実行」を設定します。秘密鍵の読み取りは `server_account` で指定します。これだけでは公開 PEM の権限は変わらないため、アカウント変更時には上記の許可も入れ替えてください。
+- For the `Limited` task execution account, grant “Read and Execute” permissions for the parent folder (this folder only) and the TOML file, and “Modify” permissions for the storage directory and its subdirectories. If using logs, also configure write permissions for the log files separately.
+- For another web server execution account, grant permission to pass through the parent folder and to read the storage location and the public PEM. To ensure these permissions are inherited by the updated public PEM, set “Read & Execute” to “Only this folder and its files” in the storage location. Specify `server_account` for reading the private key. Since this alone does not change the permissions for the public PEM, be sure to update the permissions listed above when changing accounts.
 
-**旧版からの移行:** タスクを一時停止し、上記の個別権限を設定してから、`C:\ProgramData\certpull` のセキュリティの詳細設定で `BUILTIN\Users`（`S-1-5-32-545`）の許可を削除します。保存先、既存の公開 PEM、バックアップ、TOML にも同グループの許可が残っていないことを確認します。秘密鍵の保護された ACL を上書きしないよう、子オブジェクトのアクセス許可の一括置換は使いません。タスクと Web サーバーの実行アカウントで必要なアクセスを確認してから再開します。
+**Migration from Previous Versions:** Pause the task, set the individual permissions described above, and then remove the permissions for `BUILTIN\Users` (`S-1-5-32-545`) in the advanced security settings for `C:\ProgramData\certpull`. Verify that no permissions for this group remain on the save location, the existing public PEM, the backup, or the TOML file. Do not use bulk replacement of permissions on child objects to avoid overwriting the protected ACL of the private key. Verify that the task and the web server’s execution account have the necessary access, then resume the task.
 
-[`register-certpull-task.ps1`](examples/windows/register-certpull-task.ps1) は、毎日午前3時（夏時間への切り替え後もホストのローカル時刻）に、現在のアカウントで実行するタスクを無効な状態で登録します。タスクはバッテリー駆動中も開始でき、実行中にバッテリー駆動へ切り替わっても停止しません。既定の実行レベルは `Limited` です。別の場所に配置した場合は、`-Exe` と `-Config` に絶対パスを指定します。`C:certpull.toml` や `\certpull.toml` のように現在のドライブや作業ディレクトリに依存するパスと、`\\?\` または `\\.\` で始まるデバイスパスは、`-WhatIf` でも拒否します。以下はリポジトリのルートから実行します。
+[`register-certpull-task.ps1`](examples/windows/register-certpull-task.ps1) registers a task to run under the current account at 3:00 AM every day (based on the host’s local time, even after the switch to daylight saving time), with the task set to disabled. The task can start while the system is running on battery power and will not stop if the system switches to battery power during execution. The default execution level is `Limited`. If you place the script in a different location, specify absolute paths for `-Exe` and `-Config`. Paths that depend on the current drive or working directory (such as `C:certpull.toml` or `\certpull.toml`) and device paths beginning with `\\?\` or `\\.\` are rejected even when using `-WhatIf`. The following commands are run from the root of the repository.
 
 ```powershell
-# 登録せずに動作を確認する
+# Verify operation without registering
 .\examples\windows\register-certpull-task.ps1 -WhatIf
 
-# 無効なタスクとして登録し、内容を確認する
+# Register as an invalid task and verify the contents
 .\examples\windows\register-certpull-task.ps1
 Get-ScheduledTask -TaskName certpull
 ```
 
-`[web_server]` を使い、管理者の権限で設定検証やサービス操作を行う場合は、実行アカウントで PowerShell を「管理者として実行」し、代わりに次のコマンドで登録します。`-Elevated` はタスクの実行レベルを `Highest` にする指定で、アカウント自体に管理者権限を付与するものではありません。対象サービスの照会・停止・開始権限と設定検証に必要な権限を実行アカウントに委譲済みなら、`Limited` のまま使えます。
+If you are using `[web_server]` to verify settings or manage services with administrator privileges, run PowerShell “as an administrator” under the execution account and register the task using the following command instead. The `-Elevated` parameter sets the task execution level to `Highest`; it does not grant administrator privileges to the account itself. If the necessary permissions—including the ability to query, stop, and start the target service, as well as verify settings—have already been delegated to the execution account, you can continue using the `Limited` level.
 
 ```powershell
 .\examples\windows\register-certpull-task.ps1 -Elevated -WhatIf
@@ -321,6 +374,6 @@ Get-ScheduledTask -TaskName certpull
 (Get-ScheduledTask -TaskName certpull).Principal.RunLevel
 ```
 
-昇格したタスクでは、`certpull.exe`、TOML、検証用実行ファイルを一般ユーザーが書き換えられないようにします。有効化する前に、タスクと同じアカウント・実行レベルで、設定検証、AWS 認証、保存先への書き込みを確認してください。
+For promoted tasks, ensure that regular users cannot modify `certpull.exe`, TOML, or the verification executable. Before enabling the task, verify the configuration, AWS authentication, and the ability to write to the storage location using the same account and execution level as the task.
 
-登録内容を確認してから `Enable-ScheduledTask -TaskName certpull` で有効にします。`StartWhenAvailable` を設定しているため、有効化後にスリープや電源オフで予定時刻を逃した場合も、実行条件を満たせば後から起動できます。この例では実行アカウントがログオンしている間だけ起動します。ログオフ中にも動かす場合は、タスクのプロパティで「ユーザーがログオンしているかどうかにかかわらず実行する」を設定し、その実行環境で AWS の認証と保存先へのアクセスができることを確認してください。終了コードは `(Get-ScheduledTaskInfo -TaskName certpull).LastTaskResult` で確認できます。
+Review the configuration details, then enable the task using `Enable-ScheduledTask -TaskName certpull`. Because `StartWhenAvailable` is set, even if the scheduled time is missed due to the system being asleep or powered off after enablement, the task can still run later as long as the execution conditions are met. In this example, the task runs only while the execution account is logged on. If you want the task to run even when the user is logged off, set “Run whether the user is logged on or not” in the task properties, and verify that the execution environment has access to AWS authentication and the storage location. You can check the exit code using `(Get-ScheduledTaskInfo -TaskName certpull).LastTaskResult`.
